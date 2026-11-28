@@ -17,10 +17,13 @@ public class SuperPeerKillerControl implements Control {
     private final int  bullyPid;
     private final long killAtCycle;
     private boolean    done = false;
+    /** all = true : tue TOUS les super-pairs vivants (pire cas), sinon le premier trouve. */
+    private final boolean all;
 
     public SuperPeerKillerControl(String prefix) {
         bullyPid    = Configuration.getPid(prefix + "." + PAR_PROTOCOL);
         killAtCycle = Configuration.getLong(prefix + "." + PAR_KILL_CYCLE, 20);
+        all         = Configuration.getBoolean(prefix + ".all", false);
     }
 
     @Override
@@ -32,6 +35,11 @@ public class SuperPeerKillerControl implements Control {
             if (!node.isUp()) continue;
             MobiCloudBullyElection proto =
                 (MobiCloudBullyElection) node.getProtocol(bullyPid);
+            if (proto.isSuperPeer && all) {
+                node.setFailState(Fallible.DOWN);
+                done = true;
+                continue;
+            }
             if (proto.isSuperPeer) {
                 node.setFailState(Fallible.DOWN);
                 System.err.println("[SuperPeerKiller] noeud " + i

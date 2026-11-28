@@ -1,0 +1,36 @@
+# Etape 3 -- validation evenementielle de l'election (R2-7)
+# N=50 k=49 PING/PONG periode=2000ms jitter=20% timeout=6000ms latence=50-300ms pertes=20%
+# tous les super-pairs sont tues a t = 40 s (cycle 20)
+random.seed 1234567890
+network.size 50
+simulation.endtime 400000
+simulation.logtime 1000000
+protocol.linkable peersim.core.IdleProtocol
+protocol.urt peersim.transport.UniformRandomTransport
+protocol.urt.mindelay 50
+protocol.urt.maxdelay 300
+protocol.tr peersim.transport.UnreliableTransport
+protocol.tr.transport urt
+protocol.tr.drop 0.20
+protocol.bully mobicloud.MobiCloudBullyElectionED
+protocol.bully.linkable linkable
+protocol.bully.transport tr
+protocol.bully.period 2000
+protocol.bully.jitter 0.2
+protocol.bully.timeout 6000
+init.wire WireKOut
+init.wire.k 49
+init.wire.protocol linkable
+init.start mobicloud.EDStart
+init.start.protocol bully
+include.init wire start
+control.killer mobicloud.SuperPeerKillerControl
+control.killer.protocol bully
+control.killer.killAtCycle 40000
+control.killer.all true
+control.killer.step 2000
+control.observer mobicloud.BullyCoverageObserver
+control.observer.protocol bully
+control.observer.linkable linkable
+control.observer.timeUnit 2000
+control.observer.step 2000

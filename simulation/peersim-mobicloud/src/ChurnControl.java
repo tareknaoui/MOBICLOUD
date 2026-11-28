@@ -16,10 +16,13 @@ public class ChurnControl implements Control {
 
     private final double churnRate;
     private final double reviveRate;
+    /** steady = true : on reconnecte autant de noeuds qu'on en deconnecte (population stable). */
+    private final boolean steady;
 
     public ChurnControl(String prefix) {
         churnRate  = Configuration.getDouble(prefix + "." + PAR_CHURN_RATE,  0.20);
         reviveRate = Configuration.getDouble(prefix + "." + PAR_REVIVE_RATE, 0.50);
+        steady     = Configuration.getBoolean(prefix + ".steady", false);
     }
 
     @Override
@@ -38,13 +41,17 @@ public class ChurnControl implements Control {
         }
 
         // Reconnecter une fraction des noeuds DOWN (retour WiFi/4G)
-        int toRevive = (int) (killed * reviveRate);
+        int toRevive = steady ? killed : (int) (killed * reviveRate);
         int revived  = 0;
         for (int attempt = 0; attempt < n * 3 && revived < toRevive; attempt++) {
             Node node = Network.get(CommonState.r.nextInt(n));
             if (!node.isUp()) {
                 node.setFailState(Fallible.OK);
                 revived++;
+                // mode evenementiel : le timer du noeud a ete perdu pendant la panne
+                for (int p = 0; p < node.protocolSize(); p++) {
+                    if (node.getProtocol(p) instanceof EDStartable) ((EDStartable) node.getProtocol(p)).start(node, p);
+                }
             }
         }
 
