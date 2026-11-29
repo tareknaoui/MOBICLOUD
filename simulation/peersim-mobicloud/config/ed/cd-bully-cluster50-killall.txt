@@ -1,0 +1,18 @@
+# Etape 3 -- reference en mode cycles pour l'election (meme scenario que ed-bully-*)
+random.seed 1234567890
+network.size 50
+simulation.cycles 200
+protocol.linkable peersim.core.IdleProtocol
+protocol.bully mobicloud.MobiCloudBullyElection
+protocol.bully.linkable linkable
+init.wire WireKOut
+init.wire.k 49
+init.wire.protocol linkable
+include.init wire
+control.killer mobicloud.SuperPeerKillerControl
+control.killer.protocol bully
+control.killer.killAtCycle 20
+control.killer.all true
+control.observer mobicloud.BullyCoverageObserver
+control.observer.protocol bully
+control.observer.linkable linkable

@@ -1,0 +1,23 @@
+# Etape 2 -- gossip avec filtre de Bloom (R1-2, R1-2b, R2-6)
+# N=1000 mode=full fanout=0 (0 = ceil(log2 N)) churn=0 blocs=500
+random.seed 1234567890
+network.size 1000
+simulation.cycles 60
+protocol.linkable peersim.core.IdleProtocol
+protocol.dht mobicloud.MobiCloudGossipDht
+protocol.dht.linkable linkable
+protocol.dht.fanout 0
+protocol.dht.mode full
+protocol.dht.fp 0.01
+protocol.dht.aeEvery 10
+init.wire WireKOut
+init.wire.k 5
+init.wire.protocol linkable
+init.seed mobicloud.InitialDhtSeeder
+init.seed.protocol dht
+init.seed.initialBlocks 500
+init.seed.spread true
+include.init wire seed
+control.observer mobicloud.GossipObserver
+control.observer.protocol dht
+control.observer.targetSize 500

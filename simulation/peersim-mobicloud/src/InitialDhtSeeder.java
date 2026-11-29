@@ -15,21 +15,25 @@ public class InitialDhtSeeder implements Control {
 
     private static final String PAR_PROTOCOL = "protocol";
     private static final String PAR_INITIAL_BLOCKS = "initialBlocks";
+    private static final String PAR_SPREAD = "spread";
 
     private final int dhtPid;
     private final int initialBlocks;
+    /** spread = true : chaque bloc est cree sur un noeud aleatoire (uploads repartis). */
+    private final boolean spread;
 
     public InitialDhtSeeder(String prefix) {
         dhtPid = Configuration.getPid(prefix + "." + PAR_PROTOCOL);
         initialBlocks = Configuration.getInt(prefix + "." + PAR_INITIAL_BLOCKS, 100);
+        spread = Configuration.getBoolean(prefix + "." + PAR_SPREAD, false);
     }
 
     @Override
     public boolean execute() {
-        // Injecte initialBlocks entrees dans le noeud 0
-        Node uploader = Network.get(0);
-        MobiCloudGossipDht dht = (MobiCloudGossipDht) uploader.getProtocol(dhtPid);
+        // Injecte initialBlocks entrees dans le noeud 0 (ou dans des noeuds aleatoires si spread)
         for (int blockId = 0; blockId < initialBlocks; blockId++) {
+            Node uploader = spread ? Network.get(CommonState.r.nextInt(Network.size())) : Network.get(0);
+            MobiCloudGossipDht dht = (MobiCloudGossipDht) uploader.getProtocol(dhtPid);
             int hostNodeId = CommonState.r.nextInt(Network.size());
             dht.putEntry(blockId, hostNodeId, 1L);
         }

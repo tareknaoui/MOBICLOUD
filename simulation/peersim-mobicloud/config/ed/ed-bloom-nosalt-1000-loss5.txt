@@ -1,0 +1,37 @@
+# Etape 3 -- validation evenementielle du gossip (R2-7)
+# N=1000 mode=bloom-nosalt fanout=2 periode=2000ms jitter=20% latence=50-300ms pertes=5% churn=0%
+random.seed 1234567890
+network.size 1000
+simulation.endtime 120000
+simulation.logtime 1000000
+protocol.linkable peersim.core.IdleProtocol
+protocol.urt peersim.transport.UniformRandomTransport
+protocol.urt.mindelay 50
+protocol.urt.maxdelay 300
+protocol.tr peersim.transport.UnreliableTransport
+protocol.tr.transport urt
+protocol.tr.drop 0.05
+protocol.dht mobicloud.MobiCloudGossipDhtED
+protocol.dht.linkable linkable
+protocol.dht.transport tr
+protocol.dht.fanout 2
+protocol.dht.mode bloom-nosalt
+protocol.dht.fp 0.01
+protocol.dht.aeEvery 10
+protocol.dht.period 2000
+protocol.dht.jitter 0.2
+init.wire WireKOut
+init.wire.k 5
+init.wire.protocol linkable
+init.seed mobicloud.InitialDhtSeeder
+init.seed.protocol dht
+init.seed.initialBlocks 500
+init.seed.spread true
+init.start mobicloud.EDStart
+init.start.protocol dht
+include.init wire seed start
+control.observer mobicloud.GossipObserver
+control.observer.protocol dht
+control.observer.targetSize 500
+control.observer.timeUnit 2000
+control.observer.step 2000
