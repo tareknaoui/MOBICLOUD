@@ -22,8 +22,10 @@ class SealedFile(
  * Chiffrement du fichier entier pour le schéma **chiffrer-puis-encoder**.
  *
  * - `fileMasterKey` (K_F) : 32 octets aléatoires, chiffrée pour le propriétaire (ECIES).
- * - clé de fichier = HKDF-SHA256(K_F, "file_key_v1"), AES-256-GCM, nonce aléatoire de 12 octets,
- *   données associées [AAD] (lie le chiffré au schéma et empêche sa réinterprétation).
+ * - clé de fichier = HKDF-SHA256(K_F, "file_key_v1"), AES-256-GCM, nonce aléatoire de 12 octets ;
+ * - données associées (AAD) = `mobicloud|encrypt-then-encode|v1|<fileId>|<taille du clair>` :
+ *   le chiffré est lié au fichier. Substituer le chiffré d'un autre fichier sous cette entrée de
+ *   catalogue, ou en tronquer la taille annoncée, fait échouer le tag GCM avant toute sortie de clair.
  *
  * Le chiffré est ensuite découpé par Reed-Solomon : les fragments ne contiennent que du chiffré,
  * et n'importe quel nœud détenant k fragments peut régénérer les autres sans connaître K_F.
@@ -33,7 +35,10 @@ class FileEnvelopeCipher @Inject constructor() {
 
     private val secureRandom = SecureRandom()
 
-    fun seal(plaintext: ByteArray, recipientPublicKeyBytes: ByteArray): SealedFile {
+    /**
+     * @param fileId identifiant du fichier dans le catalogue (SHA-256 hex du clair), lié par l'AAD.
+     */
+    fun seal(plaintext: ByteArray, recipientPublicKeyBytes: ByteArray, fileId: String): SealedFile {
         require(plaintext.isNotEmpty()) { "plaintext must not be empty" }
         val fileMasterKey = ByteArray(32).also { secureRandom.nextBytes(it) }
         try {
@@ -41,7 +46,7 @@ class FileEnvelopeCipher @Inject constructor() {
             val ciphertext = withFileKey(fileMasterKey) { key ->
                 Cipher.getInstance(TRANSFORMATION).run {
                     init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(TAG_BITS, nonce))
-                    updateAAD(AAD)
+                    updateAAD(aad(fileId, plaintext.size.toLong()))
                     doFinal(plaintext)
                 }
             }
@@ -56,11 +61,17 @@ class FileEnvelopeCipher @Inject constructor() {
      * @throws java.security.GeneralSecurityException si le chiffré, le nonce ou la clé ne
      *   correspondent pas (tag GCM invalide).
      */
-    fun open(ciphertext: ByteArray, nonce: ByteArray, fileMasterKey: ByteArray): ByteArray =
+    fun open(
+        ciphertext: ByteArray,
+        nonce: ByteArray,
+        fileMasterKey: ByteArray,
+        fileId: String,
+        plaintextSize: Long
+    ): ByteArray =
         withFileKey(fileMasterKey) { key ->
             Cipher.getInstance(TRANSFORMATION).run {
                 init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(TAG_BITS, nonce))
-                updateAAD(AAD)
+                updateAAD(aad(fileId, plaintextSize))
                 doFinal(ciphertext)
             }
         }
@@ -80,7 +91,10 @@ class FileEnvelopeCipher @Inject constructor() {
         private const val TAG_BITS = TAG_BYTES * 8
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private val FILE_KEY_INFO = "file_key_v1".toByteArray()
-        private val AAD = "mobicloud|encrypt-then-encode|v1".toByteArray()
+
+        /** Données associées : lient le chiffré au schéma, au fichier et à sa taille. */
+        internal fun aad(fileId: String, plaintextSize: Long): ByteArray =
+            "mobicloud|encrypt-then-encode|v1|${fileId.lowercase()}|$plaintextSize".toByteArray(Charsets.UTF_8)
 
         /** Taille du chiffré pour un clair de [plaintextSize] octets. */
         fun ciphertextSize(plaintextSize: Long): Long = plaintextSize + TAG_BYTES

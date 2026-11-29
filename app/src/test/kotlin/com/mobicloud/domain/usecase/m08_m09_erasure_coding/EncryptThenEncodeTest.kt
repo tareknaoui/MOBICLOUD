@@ -107,7 +107,7 @@ class EncryptThenEncodeTest {
     @Test
     fun `upload produces ciphertext fragments sharing the file nonce and no plaintext`() = runTest {
         val plaintext = "MobiCloud ".repeat(500).toByteArray()
-        val bundle = sealer(plaintext, owner.public.encoded, params).getOrThrow()
+        val bundle = sealer(plaintext, owner.public.encoded, params, sha256Hex(plaintext)).getOrThrow()
 
         assertEquals(CipherScheme.ENCRYPT_THEN_ENCODE, bundle.cipherScheme)
         assertEquals(plaintext.size.toLong(), bundle.plaintextSize)
@@ -125,7 +125,7 @@ class EncryptThenEncodeTest {
     @Test
     fun `owner reassembles the file from any k fragments including parity`() = runTest {
         val plaintext = Random(7).nextBytes(10_003)
-        val bundle = sealer(plaintext, owner.public.encoded, params).getOrThrow()
+        val bundle = sealer(plaintext, owner.public.encoded, params, sha256Hex(plaintext)).getOrThrow()
 
         for (subset in listOf(listOf(0, 1, 2, 3), listOf(1, 3, 4, 5), listOf(0, 2, 4, 5))) {
             val result = assemble(plaintext, bundle, blocksOf(bundle, subset)).result
@@ -138,7 +138,7 @@ class EncryptThenEncodeTest {
     @Test
     fun `an altered fragment is detected before decoding`() = runTest {
         val plaintext = Random(8).nextBytes(4_096)
-        val bundle = sealer(plaintext, owner.public.encoded, params).getOrThrow()
+        val bundle = sealer(plaintext, owner.public.encoded, params, sha256Hex(plaintext)).getOrThrow()
         val blocks = blocksOf(bundle, listOf(0, 1, 2, 4)).toMutableMap()
         val victim = blocks.getValue(2)
         blocks[2] = victim.copy(ciphertext = victim.ciphertext.copyOf().also { it[0] = (it[0] + 1).toByte() })
@@ -151,7 +151,7 @@ class EncryptThenEncodeTest {
     @Test
     fun `another device's key cannot open the file`() = runTest {
         val plaintext = Random(9).nextBytes(2_048)
-        val bundle = sealer(plaintext, owner.public.encoded, params).getOrThrow()
+        val bundle = sealer(plaintext, owner.public.encoded, params, sha256Hex(plaintext)).getOrThrow()
         val stranger = ecKeyPair()
         coEvery { securityRepository.getEncryptionIdentity() } returns
             Result.success(EncryptionIdentity(stranger.public.encoded, stranger.private))
@@ -164,7 +164,7 @@ class EncryptThenEncodeTest {
     @Test
     fun `lost fragments are regenerated without the key, byte for byte`() = runTest {
         val plaintext = Random(10).nextBytes(7_777)
-        val bundle = sealer(plaintext, owner.public.encoded, params).getOrThrow()
+        val bundle = sealer(plaintext, owner.public.encoded, params, sha256Hex(plaintext)).getOrThrow()
         // Le réparateur ne reçoit que des fragments de chiffré (aucune clé, aucun SecurityRepository).
         val survivors = bundle.encryptedFragments.filter { it.index in setOf(1, 2, 4, 5) }.map {
             ErasureFragment(index = it.index, isParity = it.isParity, data = it.ciphertext, originalFileSize = it.originalFileSize)
@@ -177,6 +177,23 @@ class EncryptThenEncodeTest {
             val original = bundle.encryptedFragments.first { it.index == frag.index }.ciphertext
             assertArrayEquals("fragment ${frag.index}", original, frag.data)
             assertEquals("même blockId", sha256Hex(original), sha256Hex(frag.data))
+        }
+    }
+
+    @Test
+    fun `the ciphertext is bound to its file id and size by the AAD`() {
+        val cipher = FileEnvelopeCipher()
+        val fileA = Random(11).nextBytes(1_000)
+        val idA = sha256Hex(fileA)
+        val sealed = cipher.seal(fileA, owner.public.encoded, idA)
+        val key = com.mobicloud.core.security.unwrapFileMasterKey(sealed.wrappedFileMasterKey, owner.private)
+
+        assertArrayEquals(fileA, cipher.open(sealed.ciphertext, sealed.nonce, key, idA, 1_000L))
+        // Chiffré de A présenté sous l'entrée d'un autre fichier, ou avec une autre taille : rejet.
+        val otherId = sha256Hex(Random(12).nextBytes(1_000))
+        for ((id, size) in listOf(otherId to 1_000L, idA to 999L)) {
+            val rejected = runCatching { cipher.open(sealed.ciphertext, sealed.nonce, key, id, size) }
+            assertTrue("($id, $size) devrait être rejeté", rejected.exceptionOrNull() is java.security.GeneralSecurityException)
         }
     }
 }

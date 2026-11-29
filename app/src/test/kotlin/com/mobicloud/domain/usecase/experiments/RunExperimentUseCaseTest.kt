@@ -90,7 +90,7 @@ class RunExperimentUseCaseTest {
         coEvery { select(any(), any(), any()) } returns Result.success(OptimalPeersResult(ErasureParameters(2, 1), emptyList()))
         coEvery { security.getEncryptionIdentity() } returns Result.success(EncryptionIdentity(ByteArray(65) { 1 }, mockk()))
         val wrapped = WrappedFileMasterKey(ByteArray(65) { 1 }, ByteArray(12), ByteArray(48))
-        coEvery { encryptThenEncode.seal(any(), any()) } returns SealedFile(ByteArray(4_112), ByteArray(12) { 1 }, wrapped)
+        coEvery { encryptThenEncode.seal(any(), any(), any()) } returns SealedFile(ByteArray(4_112), ByteArray(12) { 1 }, wrapped)
         coEvery { encryptThenEncode.encode(any(), any(), any()) } returns EncryptedBundle(
             (0..2).map { EncryptedFragment(it, it == 2, ByteArray(100), ByteArray(12), 20) },
             wrapped

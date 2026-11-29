@@ -369,7 +369,7 @@ class ExplorerViewModel @Inject constructor(
                 // Chiffrer-puis-encoder : le fichier entier est chiffré (AES-256-GCM) puis le chiffré
                 // est découpé par Reed-Solomon ; les hôtes ne reçoivent que des morceaux de chiffré
                 // et un fragment perdu peut être régénéré sans la clé (RegenerateFragmentsUseCase).
-                val bundle = encryptThenEncodeUseCase(fileBytes, encryptionIdentity.publicKeyBytes, params)
+                val bundle = encryptThenEncodeUseCase(fileBytes, encryptionIdentity.publicKeyBytes, params, fileId = fileHash)
                     .getOrElse { e ->
                         _storeState.value = StoreState.Error("Encryption failed: ${e.message ?: "unknown error"}")
                         scheduleReset()

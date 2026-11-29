@@ -33,8 +33,8 @@ class EncryptThenEncodeUseCase @Inject constructor(
     private val encoder: EncodeErasureFragmentsUseCase
 ) {
     /** Étape 1 : chiffrement du fichier entier pour [recipientPublicKeyBytes]. */
-    suspend fun seal(plaintext: ByteArray, recipientPublicKeyBytes: ByteArray): SealedFile =
-        withContext(Dispatchers.Default) { envelopeCipher.seal(plaintext, recipientPublicKeyBytes) }
+    suspend fun seal(plaintext: ByteArray, recipientPublicKeyBytes: ByteArray, fileId: String): SealedFile =
+        withContext(Dispatchers.Default) { envelopeCipher.seal(plaintext, recipientPublicKeyBytes, fileId) }
 
     /** Étape 2 : encodage Reed-Solomon du chiffré. */
     suspend fun encode(sealed: SealedFile, plaintextSize: Long, params: ErasureParameters): EncryptedBundle {
@@ -58,8 +58,9 @@ class EncryptThenEncodeUseCase @Inject constructor(
     suspend operator fun invoke(
         plaintext: ByteArray,
         recipientPublicKeyBytes: ByteArray,
-        params: ErasureParameters
+        params: ErasureParameters,
+        fileId: String
     ): Result<EncryptedBundle> = runCatching {
-        encode(seal(plaintext, recipientPublicKeyBytes), plaintext.size.toLong(), params)
+        encode(seal(plaintext, recipientPublicKeyBytes, fileId), plaintext.size.toLong(), params)
     }
 }

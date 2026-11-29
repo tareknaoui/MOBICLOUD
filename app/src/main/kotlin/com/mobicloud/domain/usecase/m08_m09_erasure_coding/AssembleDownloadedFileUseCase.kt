@@ -143,7 +143,7 @@ class AssembleDownloadedFileUseCase @Inject constructor(
                 // Chiffrer-puis-encoder : les blocs sont des fragments Reed-Solomon du chiffré.
                 // Intégrité par fragment (SHA-256 = blockId), décodage RS sans clé, puis un seul
                 // déchiffrement AES-GCM du fichier entier (tag = intégrité globale).
-                val plaintext = openEncryptThenEncode(blocks, params, catalog.originalFileSize, fileMasterKey)
+                val plaintext = openEncryptThenEncode(blocks, params, fileHash, catalog.originalFileSize, fileMasterKey)
                 processedCounter.set(k)
                 withContext(Dispatchers.IO) { tempFile.writeBytes(plaintext) }
                 digest.update(plaintext)
@@ -154,8 +154,8 @@ class AssembleDownloadedFileUseCase @Inject constructor(
 
                 // 3. Déchiffrement parallèle (CPU-bound) sur Dispatchers.Default.
                 //    Chaque bloc dérive sa propre `blockKey` via HKDF + index ; clé zéroïsée
-                //    immédiatement après `Cipher.doFinal` (pattern strictement identique à
-                //    FragmentCipherUseCase.decrypt).
+                //    immédiatement après `Cipher.doFinal` (format encoder-puis-chiffrer, conservé
+                //    uniquement pour relire les fichiers stockés avant chiffrer-puis-encoder).
                 val decryptedFragments: List<ErasureFragment> = coroutineScope {
                     blocks.values.map { block ->
                         async {
@@ -315,6 +315,7 @@ class AssembleDownloadedFileUseCase @Inject constructor(
     private suspend fun openEncryptThenEncode(
         blocks: Map<Int, DownloadedBlock>,
         params: ErasureParameters,
+        fileId: String,
         plaintextSize: Long,
         fileMasterKey: ByteArray
     ): ByteArray {
@@ -337,7 +338,7 @@ class AssembleDownloadedFileUseCase @Inject constructor(
         }
         return withContext(Dispatchers.Default) {
             try {
-                envelopeCipher.open(ciphertext, nonce, fileMasterKey)
+                envelopeCipher.open(ciphertext, nonce, fileMasterKey, fileId, plaintextSize)
             } catch (e: GeneralSecurityException) {
                 throw DownloadException.CorruptBlock("tag AES-GCM invalide : ${e.message}")
             }

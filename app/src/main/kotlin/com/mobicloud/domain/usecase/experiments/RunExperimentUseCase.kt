@@ -104,7 +104,7 @@ class RunExperimentUseCase @Inject constructor(
                     val t1 = clockMs()
                     // Chiffrer-puis-encoder : chiffrement du fichier entier, puis RS sur le chiffré.
                     val recipient = securityRepository.getEncryptionIdentity().getOrThrow().publicKeyBytes
-                    val sealed = encryptThenEncode.seal(bytes, recipient)
+                    val sealed = encryptThenEncode.seal(bytes, recipient, fileId = hash)
                     val t2 = clockMs()
                     val bundle = encryptThenEncode.encode(sealed, bytes.size.toLong(), selection.params)
                     val t3 = clockMs()

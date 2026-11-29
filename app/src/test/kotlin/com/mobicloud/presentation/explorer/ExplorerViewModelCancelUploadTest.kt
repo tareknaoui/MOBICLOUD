@@ -1,7 +1,6 @@
 package com.mobicloud.presentation.explorer
 
 import android.content.Context
-import com.mobicloud.core.security.FragmentCipherUseCase
 import com.mobicloud.domain.repository.CatalogRepository
 import com.mobicloud.domain.repository.SecurityRepository
 import com.mobicloud.domain.usecase.m03_m04_gossip_heartbeat.GossipSyncUseCase

@@ -13,21 +13,16 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * Story 6.3 — primitives cryptographiques partagées entre [FragmentCipherUseCase]
- * (encrypt/decrypt) et [com.mobicloud.domain.usecase.m08_m09_erasure_coding.AssembleDownloadedFileUseCase]
- * (déchiffrement par bloc).
+ * Primitives cryptographiques partagées par [FileEnvelopeCipher] (chiffrer-puis-encoder) et
+ * [com.mobicloud.domain.usecase.m08_m09_erasure_coding.AssembleDownloadedFileUseCase]
+ * (lecture des deux formats).
  *
  * `hkdfSha256` reste dans [HkdfSha256.kt] (impl existante RFC 5869). Ce fichier
- * extrait `unwrapFileMasterKey` (auparavant private dans `FragmentCipherUseCase`)
- * pour permettre sa réutilisation dans le pipeline d'assemblage sans dupliquer
- * le wiring ECDH + AES-GCM.
+ * regroupe l'enveloppe ECIES de la `fileMasterKey` (wrap / unwrap).
  */
 
 /**
  * Story 6.3 — déchiffre la `fileMasterKey` (32 octets) wrappée via ECIES.
- *
- * Pattern strictement identique à l'ancienne implémentation privée de
- * `FragmentCipherUseCase.unwrapFileMasterKey` (qui consomme désormais ce helper).
  *
  * @throws java.security.GeneralSecurityException si la clé privée est incorrecte ou
  * si le payload AES-GCM est corrompu (tag mismatch).

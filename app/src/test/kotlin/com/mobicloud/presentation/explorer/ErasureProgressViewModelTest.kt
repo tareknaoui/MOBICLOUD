@@ -180,7 +180,7 @@ class ErasureProgressViewModelTest {
             yield()  // laisse le collecteur voir Encoding (préparation)
             Result.success(OptimalPeersResult(params = ErasureParameters(), selectedPeers = emptyList()))
         }
-        coEvery { encryptThenEncodeUseCase(any(), any(), any()) } coAnswers {
+        coEvery { encryptThenEncodeUseCase(any(), any(), any(), any()) } coAnswers {
             yield()  // laisse le collecteur voir Encrypting avant la fin du chiffrement/encodage
             Result.success(bundle)
         }
@@ -237,7 +237,7 @@ class ErasureProgressViewModelTest {
 
         coEvery { securityRepository.getIdentity() } returns
             Result.success(NodeIdentity("nodeId", Random.nextBytes(65)))
-        coEvery { encryptThenEncodeUseCase(any(), any(), any()) } returns Result.success(bundle)
+        coEvery { encryptThenEncodeUseCase(any(), any(), any(), any()) } returns Result.success(bundle)
 
         // yield() après chaque callback pour capturer l'état intermédiaire post-échec
         coEvery { distributeEncryptedBlocksUseCase.distribute(any(), any(), any(), any(), any(), any()) } coAnswers {
@@ -287,7 +287,7 @@ class ErasureProgressViewModelTest {
 
         // Utilise CompletableDeferred pour maintenir la coroutine en état InProgress.Encoding
         val proceed = CompletableDeferred<Unit>()
-        coEvery { encryptThenEncodeUseCase(any(), any(), any()) } coAnswers {
+        coEvery { encryptThenEncodeUseCase(any(), any(), any(), any()) } coAnswers {
             proceed.await()  // suspend jusqu'à déblocage explicite
             Result.success(bundle)
         }
@@ -308,7 +308,7 @@ class ErasureProgressViewModelTest {
         viewModel.storeFile(fakeUri)
 
         // encode ne doit avoir été appelé qu'une seule fois (le 2ème appel a été ignoré)
-        coVerify(exactly = 1) { encryptThenEncodeUseCase(any(), any(), any()) }
+        coVerify(exactly = 1) { encryptThenEncodeUseCase(any(), any(), any(), any()) }
 
         // Déblocage pour que la coroutine se termine proprement
         proceed.complete(Unit)
