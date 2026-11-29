@@ -33,7 +33,8 @@ class TriggerAutoRepairUseCase @Inject constructor(
     private val localRepairBuffer: LocalRepairBuffer,
     private val networkEventRepository: NetworkEventRepository,
     private val eventRecorder: com.mobicloud.domain.usecase.experiments.ProtocolEventRecorder =
-        com.mobicloud.domain.usecase.experiments.NoOpProtocolEventRecorder
+        com.mobicloud.domain.usecase.experiments.NoOpProtocolEventRecorder,
+    private val lostBlockRegenerator: LostBlockRegenerator = LostBlockRegenerator.Disabled
 ) {
 
     companion object {
@@ -46,6 +47,9 @@ class TriggerAutoRepairUseCase @Inject constructor(
         // Pour n>=2 (dynamicN déjà relevé), aucune copie secondaire n'est créée — la tolérance
         // vient des vrais fragments de parité erasure-coding, moins cher qu'une duplication brute.
         const val UNDER_REPLICATION_THRESHOLD = 2
+
+        /** Délai avant de retenter la régénération d'un bloc après un échec transitoire. */
+        const val REGEN_RETRY_MS = 60_000L
         private const val LOGTAG = "MobiCloud:Migrate"
     }
 
@@ -55,6 +59,14 @@ class TriggerAutoRepairUseCase @Inject constructor(
      *  - la future transition multi-réplica sans modifier le const public.
      */
     internal var threshold: Int = UNDER_REPLICATION_THRESHOLD
+
+    internal var clockMs: () -> Long = System::currentTimeMillis
+
+    /** Dernier échec de régénération par blockId (backoff [REGEN_RETRY_MS]). */
+    private val regenFailedAt = HashMap<String, Long>()
+
+    /** Régénérations différées pendant l'ouverture courante du circuit (journalisées une fois). */
+    private val regenDeferred = HashSet<String>()
 
     /**
      * Scanne les nœuds INACTIVE et planifie une réplication pour chaque blockId
@@ -78,6 +90,7 @@ class TriggerAutoRepairUseCase @Inject constructor(
         if (inactivePeers.isEmpty()) return@runCatching
 
         val circuitOpen = circuitBreakerUseCase.isCircuitOpen.value
+        if (!circuitOpen) regenDeferred.clear()
         if (circuitOpen) {
             networkEventRepository.pushEvent("[REPAIR] Circuit-Breaker OPEN — directives enfilées dans LocalRepairBuffer")
         }
@@ -87,6 +100,9 @@ class TriggerAutoRepairUseCase @Inject constructor(
         var mutationHappened = false
 
         for (inactive in inactivePeers) {
+            // Vrai si un bloc de ce nœud reste à régénérer : ses entrées DHT sont alors gardées
+            // pour un nouvel essai au prochain scan.
+            var retryPending = false
             val orphanedEntries = dhtRepository.findByNodeId(inactive.identity.nodeId)
                 .getOrElse { emptyList() }
             if (orphanedEntries.isEmpty()) continue
@@ -101,10 +117,49 @@ class TriggerAutoRepairUseCase @Inject constructor(
 
                 Log.i(LOGTAG, "[REPAIR] Bloc sous-replique ${entry.blockId.take(16)} — hotes actifs=${activeHosts.size}")
                 if (activeHosts.isEmpty()) {
-                    networkEventRepository.pushEvent(
-                        "[REPAIR] ${entry.blockId.take(16)} PERDU — aucun hôte actif (nœud ${inactive.identity.nodeId.take(8)} INACTIVE)"
-                    )
-                    continue  // impossible à réparer sans source
+                    // Plus aucune copie : régénération sans clé à partir de k autres fragments
+                    // (chiffrer-puis-encoder, manifeste remis par le propriétaire).
+                    if (!lostBlockRegenerator.knows(entry.blockId)) {
+                        networkEventRepository.pushEvent(
+                            "[REPAIR] ${entry.blockId.take(16)} PERDU — aucun hôte actif et aucun manifeste (nœud ${inactive.identity.nodeId.take(8)} INACTIVE)"
+                        )
+                        continue
+                    }
+                    if (circuitOpen) {
+                        // Churn massif : régénération différée, DHT préservée ; si l'hôte revient
+                        // avant la fermeture du circuit, aucune réparation n'aura été dépensée.
+                        if (regenDeferred.add(entry.blockId)) {
+                            eventRecorder.record(com.mobicloud.domain.usecase.experiments.ProtocolEventType.REPAIR_BUFFERED, detail = "regen:${entry.blockId.take(16)}")
+                            networkEventRepository.pushEvent("[REPAIR] ${entry.blockId.take(16)} — régénération différée (circuit ouvert)")
+                        }
+                        continue
+                    }
+                    val now = clockMs()
+                    val lastFailure = regenFailedAt[entry.blockId]
+                    if (lastFailure != null && now - lastFailure < REGEN_RETRY_MS) {
+                        retryPending = true
+                        continue
+                    }
+                    when (val outcome = lostBlockRegenerator.regenerate(entry.blockId, activePeers, identity.nodeId)) {
+                        is RegenerationOutcome.Regenerated -> {
+                            regenFailedAt.remove(entry.blockId)
+                            mutationHappened = true
+                            eventRecorder.record(com.mobicloud.domain.usecase.experiments.ProtocolEventType.REPAIR_REGENERATED, 1.0, entry.blockId.take(16))
+                            val msg = "[REPAIR] ${entry.blockId.take(16)} régénéré sans clé → ${outcome.destinationNodeId.take(8)}"
+                            networkEventRepository.pushEvent(msg)
+                            Log.i(LOGTAG, msg)
+                        }
+                        is RegenerationOutcome.Failed -> {
+                            regenFailedAt[entry.blockId] = now
+                            retryPending = true
+                            eventRecorder.record(com.mobicloud.domain.usecase.experiments.ProtocolEventType.REPAIR_REGEN_FAILED, detail = "${entry.blockId.take(16)} ${outcome.reason}")
+                            networkEventRepository.pushEvent("[REPAIR] ${entry.blockId.take(16)} régénération impossible pour l'instant : ${outcome.reason}")
+                        }
+                        RegenerationOutcome.NoManifest -> networkEventRepository.pushEvent(
+                            "[REPAIR] ${entry.blockId.take(16)} PERDU — manifeste disparu"
+                        )
+                    }
+                    continue
                 }
 
                 // Sélection donneur : premier hôte actif, hors soi-même (un SP peut co-héberger).
@@ -232,7 +287,7 @@ class TriggerAutoRepairUseCase @Inject constructor(
             // AC#4 — purge des entrées du nœud INACTIVE uniquement hors churn storm.
             // Sous circuit OPEN, on préserve l'info locator : les directives sont bufferisées
             // et la purge se fera naturellement au prochain scan une fois le circuit fermé.
-            if (!circuitOpen) {
+            if (!circuitOpen && !retryPending) {
                 dhtRepository.deleteByNodeId(inactive.identity.nodeId)
                     .onSuccess { mutationHappened = true }
                     .onFailure {

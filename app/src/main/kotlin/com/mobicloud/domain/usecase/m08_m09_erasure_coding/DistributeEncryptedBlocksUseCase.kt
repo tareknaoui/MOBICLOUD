@@ -36,7 +36,9 @@ class DistributeEncryptedBlocksUseCase @Inject constructor(
     private val securityRepository: SecurityRepository,
     private val insertDhtEntryUseCase: InsertDhtEntryUseCase,
     private val requestInterClusterHostingUseCase: RequestInterClusterHostingUseCase,
-    private val nodeSettingsRepository: NodeSettingsRepository
+    private val nodeSettingsRepository: NodeSettingsRepository,
+    private val repairManifestAnnouncer: com.mobicloud.domain.usecase.m06_m07_repair_migration.RepairManifestAnnouncer =
+        com.mobicloud.domain.usecase.m06_m07_repair_migration.RepairManifestAnnouncer.NoOp
 ) {
 
     private companion object {
@@ -368,6 +370,10 @@ class DistributeEncryptedBlocksUseCase @Inject constructor(
         // index reconstructible via gossip).
         catalogRepository.insertOwnerEntry(catalogEntry)
             .getOrElse { return@withContext Result.failure(it) }
+
+        // Réparation sans clé : le Super-Pair reçoit la structure RS du fichier (aucune clé),
+        // pour régénérer un fragment perdu en l'absence du propriétaire. Best-effort.
+        repairManifestAnnouncer.announce(listOf(catalogEntry))
 
         deliveries.forEach { delivery ->
             val ip = delivery.peer.ipAddress ?: return@forEach

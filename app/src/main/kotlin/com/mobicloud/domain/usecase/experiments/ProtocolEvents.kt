@@ -13,7 +13,11 @@ enum class ProtocolEventType {
     REPAIR_EMITTED,
     REPAIR_BUFFERED,
     REPAIR_DROPPED,
-    REPAIR_DRAINED
+    REPAIR_DRAINED,
+    /** Bloc sans hôte actif régénéré sans clé à partir de k autres fragments (value = 1). */
+    REPAIR_REGENERATED,
+    /** Régénération tentée mais impossible pour l'instant (moins de k fragments joignables...). */
+    REPAIR_REGEN_FAILED
 }
 
 interface ProtocolEventRecorder {

@@ -119,6 +119,8 @@ class MobicloudP2PService : Service() {
     @Inject lateinit var executeMigrationPlanUseCase: ExecuteMigrationPlanUseCase
     @Inject lateinit var sendDepartureNoticeUseCase: SendDepartureNoticeUseCase
     @Inject lateinit var triggerAutoRepairUseCase: TriggerAutoRepairUseCase
+    @Inject lateinit var repairManifestStore: com.mobicloud.domain.usecase.m06_m07_repair_migration.RepairManifestStore
+    @Inject lateinit var announceRepairManifestsUseCase: com.mobicloud.domain.usecase.m06_m07_repair_migration.AnnounceRepairManifestsUseCase
     @Inject lateinit var executeReplicationPlanUseCase: ExecuteReplicationPlanUseCase
     @Inject lateinit var localDiscoveryRepository: LocalDiscoveryRepository
     @Inject lateinit var nodeSettingsRepository: NodeSettingsRepository
@@ -163,6 +165,8 @@ class MobicloudP2PService : Service() {
         private const val ELECTION_RETRY_DELAY_MS = 5_000L
         /** Story 7.3 — intervalle du scan auto-réparation (compromis détection vs thrash). */
         private const val AUTO_REPAIR_SCAN_INTERVAL_MS = 10_000L
+        /** Ré-annonce des manifestes de réparation au Super-Pair (en plus de chaque changement de SP). */
+        private const val MANIFEST_REANNOUNCE_MS = 5 * 60_000L
     }
 
     // P3: Guard contre les appels multiples de onStartCommand (START_STICKY)
@@ -306,6 +310,11 @@ class MobicloudP2PService : Service() {
             }
             gossipRelayChannel.replicationPlanHandler = { plan ->
                 executeReplicationPlanUseCase.onReplicationPlanReceived(plan)
+            }
+            // Réparation sans clé : manifestes remis par les propriétaires (structure RS, aucune clé).
+            gossipRelayChannel.repairManifestHandler = { fromNodeId, batch ->
+                repairManifestStore.putAll(batch.manifests)
+                Log.i(LOGTAG, "[REPAIR] ${batch.manifests.size} manifeste(s) reçu(s) de ${fromNodeId.take(8)} (total ${repairManifestStore.size()})")
             }
 
             gossipRelayChannel.startIncomingDispatch()
@@ -865,6 +874,27 @@ class MobicloudP2PService : Service() {
                     signalingRepository.fetchActiveSuperPeers()
                         .onFailure { Log.w(LOGTAG, "fetchActiveSuperPeers échoué", it) }
                     delay(10_000L)
+                }
+            }
+
+            // Réparation sans clé — remise des manifestes de ses fichiers au Super-Pair courant :
+            // dès qu'un (nouveau) Super-Pair est connu, puis toutes les MANIFEST_REANNOUNCE_MS.
+            // Le Super-Pair ne les garde qu'en mémoire : rotation et failover sont ainsi couverts.
+            launch {
+                delay(20_000L)
+                var announcedTo: String? = null
+                var lastAnnounceMs = 0L
+                while (isActive) {
+                    val superPeerId = peerRepository.peers.value
+                        .firstOrNull { it.isSuperPair && it.isActive }?.identity?.nodeId
+                    val now = SystemClock.elapsedRealtime()
+                    if (superPeerId != null && (superPeerId != announcedTo || now - lastAnnounceMs >= MANIFEST_REANNOUNCE_MS)) {
+                        runCatching { announceRepairManifestsUseCase.announceAll() }
+                            .onFailure { Log.w(LOGTAG, "Annonce des manifestes échouée", it) }
+                        announcedTo = superPeerId
+                        lastAnnounceMs = now
+                    }
+                    delay(15_000L)
                 }
             }
 

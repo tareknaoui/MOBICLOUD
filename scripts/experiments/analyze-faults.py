@@ -5,7 +5,8 @@ Pour chaque cycle de coupure et chaque téléphone observateur :
   - détection : délai entre la coupure et le premier pair vu inactif ;
   - ouverture : délai entre la coupure et l'ouverture du circuit (ou « fermé ») ;
   - fermeture : délai entre le rétablissement et la fermeture du circuit ;
-  - réparations émises, mises en file, abandonnées, relâchées à la fermeture.
+  - réparations émises, mises en file, abandonnées, relâchées à la fermeture ;
+  - fragments perdus régénérés sans clé par le super-peer (chiffrer-puis-encoder).
 Les ouvertures avant la première coupure sont signalées comme fausses alertes.
 Les horloges des téléphones sont ramenées à celle du PC (précision ~1 s).
 
@@ -76,6 +77,8 @@ def analyze(victims, cycles, events):
                 "buffered": sum(1 for e in window if e["type"] == "REPAIR_BUFFERED"),
                 "dropped": sum(1 for e in window if e["type"] == "REPAIR_DROPPED"),
                 "drained": int(sum(e["value"] for e in window if e["type"] == "REPAIR_DRAINED")),
+                "regenerated": sum(1 for e in window if e["type"] == "REPAIR_REGENERATED"),
+                "regen_failed": sum(1 for e in window if e["type"] == "REPAIR_REGEN_FAILED"),
             })
     first_cut = cycles[0]["cut"] if cycles else float("inf")
     false_alarms = {s: sum(1 for e in events[s] if e["type"] == "CIRCUIT_OPEN" and e["t"] < first_cut) for s in observers}
@@ -103,7 +106,8 @@ def main():
     if not observers:
         sys.exit("Aucun journal d'observateur récupéré.")
 
-    cols = ["cycle", "observer", "detect_s", "open_s", "close_after_restore_s", "emitted", "buffered", "dropped", "drained"]
+    cols = ["cycle", "observer", "detect_s", "open_s", "close_after_restore_s", "emitted", "buffered", "dropped", "drained",
+            "regenerated", "regen_failed"]
     print(" | ".join(cols))
     for r in results:
         print(" | ".join(show(r[c]) for c in cols))
@@ -116,7 +120,8 @@ def main():
               f" · ouverture {show(median([r['open_s'] for r in rs]))} s"
               f" · fermeture après retour {show(median([r['close_after_restore_s'] for r in rs]))} s"
               f" · réparations émises {sum(r['emitted'] for r in rs)}, retenues {sum(r['buffered'] for r in rs)},"
-              f" abandonnées {sum(r['dropped'] for r in rs)} · fausses alertes avant injection {false_alarms[s]}")
+              f" abandonnées {sum(r['dropped'] for r in rs)}, régénérées sans clé {sum(r['regenerated'] for r in rs)}"
+              f" (échecs {sum(r['regen_failed'] for r in rs)}) · fausses alertes avant injection {false_alarms[s]}")
 
     out = os.path.join(sys.argv[1], "fault_summary.csv")
     with open(out, "w", newline="", encoding="utf-8") as f:
