@@ -283,17 +283,23 @@ story += [table(["Mode (pertes par message)", "Super-pairs avant la panne", "Nœ
 
 story.append(P("3.6 Tableau complet des configurations de gossip", h2))
 rows = []
-for c in sorted(k for k in G if k.startswith("ed-")):
+def _key(k):
+    mode, rest = k[3:].split("-1000-")
+    loss = int(rest.split("-")[0].replace("loss", ""))
+    return (mode, "lathigh" in rest, "churn20" in rest, loss)
+
+
+for c in sorted((k for k in G if k.startswith("ed-")), key=_key):
     x = G[c]
     parts = c[3:].split("-1000-")
     mode = {"full": "Échange complet", "bloom-nosalt": "Bloom sans sel", "bloom-salt-ae": "Bloom salé + AE"}[parts[0]]
     rest = parts[1].split("-")
     loss = rest[0].replace("loss", "") + " %"
-    var = "latence élevée" if "lathigh" in rest else ("churn 20 %" if "churn20" in rest else "—")
+    var = "latence élevée" if "lathigh" in rest else ("churn 20&nbsp;%" if "churn20" in rest else "—")
     rows.append([mode, loss, var, ok(c), conv(c), f(x["endmiss"]["mean"], 1), mb(x["bytes_conv"]["mean"], 0),
                  mb(x["steady"]["mean"], 1)])
 story += [table(["Mode", "Pertes", "Variante", "Graines ayant convergé", "Cycles [IC95]", "Entrées manquantes (fin)",
-                 "Trafic jusqu'à convergence", "Trafic par cycle"], rows, [2.8, 1.3, 2.2, 1.9, 3.0, 1.9, 2.0, 1.8]),
+                 "Trafic total", "Trafic par cycle"], rows, [2.9, 1.4, 1.9, 1.8, 3.1, 2.1, 1.8, 1.9]),
           Spacer(1, 4),
           P("<i>Toutes les configurations : N = 1 000, mode événementiel. Pour les configurations avec churn, « Graines "
             "ayant convergé » compte les graines qui ont convergé au moins une fois.</i>")]
