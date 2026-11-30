@@ -15,10 +15,15 @@ public class BatteryObserver implements Control {
 
     private static final String PAR_BATTERY = "battery";
 
+    private static final String PAR_STOP = "stopBelow";
+
     private final int batteryPid;
+    /** Arrete la simulation quand la fraction de noeuds vivants passe sous ce seuil (0 = jamais). */
+    private final double stopBelow;
 
     public BatteryObserver(String prefix) {
         batteryPid = Configuration.getPid(prefix + "." + PAR_BATTERY);
+        stopBelow  = Configuration.getDouble(prefix + "." + PAR_STOP, 0.0);
     }
 
     @Override
@@ -50,6 +55,6 @@ public class BatteryObserver implements Control {
             deadBattery,
             total);
 
-        return false;
+        return aliveNodes < stopBelow * total;
     }
 }

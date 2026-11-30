@@ -1,0 +1,25 @@
+# Etape 4 -- sensibilite energetique (R2-8)
+# fanout=3 costPerSend=0.1 costPerReceive=0.2 costPerCycle=0 (% de batterie)
+random.seed 1234567890
+network.size 1000
+simulation.cycles 456
+protocol.linkable peersim.core.IdleProtocol
+protocol.battery mobicloud.BatteryProtocol
+protocol.battery.initialLevel 100.0
+protocol.battery.costPerSend 0.1
+protocol.battery.costPerReceive 0.2
+protocol.battery.costPerCycle 0
+protocol.dht mobicloud.MobiCloudGossipDht
+protocol.dht.linkable linkable
+protocol.dht.fanout 3
+protocol.dht.battery battery
+init.wire WireKOut
+init.wire.k 5
+init.wire.protocol linkable
+init.seed mobicloud.InitialDhtSeeder
+init.seed.protocol dht
+init.seed.initialBlocks 100
+include.init wire seed
+control.observer mobicloud.BatteryObserver
+control.observer.battery battery
+control.observer.stopBelow 0.4
