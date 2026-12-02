@@ -293,10 +293,9 @@ story += [P("7. Fichiers et commandes", h1),
             "relancer <font face='Courier'>run_multiseed.py</font> et <font face='Courier'>analyze_energy.py</font>.")]
 
 story += [KeepTogether([P("8. Étape suivante", h1),
-          P("Simulation de la parité (R1-5, R2-9) : remplacer les seuils fixes 0,5 / 0,8 par la cible de "
-            "disponibilité 0,999, évaluer selon la taille du cluster et la répartition des fiabilités, et comparer "
-            "à une parité fixe et à la réplication. Quand les mesures sur téléphone seront disponibles, il suffira "
-            "de relancer la configuration calibrée pour donner une durée de vie absolue.")])]
+          P("Comparaison avec des références (R2-1) : réplication et approches P2P établies sous des hypothèses "
+            "communes (disponibilité, bande passante, énergie, latence). Quand les mesures sur téléphone seront "
+            "disponibles, il suffira de relancer la configuration calibrée pour donner une durée de vie absolue.")])]
 
 
 def on_page(c, d):
