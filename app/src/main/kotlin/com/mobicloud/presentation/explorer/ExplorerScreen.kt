@@ -128,9 +128,13 @@ fun ExplorerScreen(
     }
     LaunchedEffect(terminalState) {
         when (terminalState) {
-            is StoreState.Success -> snackbarHostState.showSnackbar(
-                "Saved across ${terminalState.nodeCount} member${if (terminalState.nodeCount > 1) "s" else ""}"
-            )
+            is StoreState.Success -> {
+                val saved = "Saved across ${terminalState.nodeCount} member${if (terminalState.nodeCount > 1) "s" else ""}"
+                val warning = terminalState.belowTargetAvailability?.let {
+                    " — redundancy below target (estimated availability ${"%.1f".format(it * 100)} %)"
+                } ?: ""
+                snackbarHostState.showSnackbar(saved + warning)
+            }
             is StoreState.Error -> {
                 android.util.Log.d("MobiCloud:Explorer", "[STORE-ERROR] ${terminalState.message}")
                 snackbarHostState.showSnackbar("An error occurred. Please try again.")

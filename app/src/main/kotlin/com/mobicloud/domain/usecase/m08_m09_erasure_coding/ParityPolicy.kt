@@ -5,8 +5,10 @@ package com.mobicloud.domain.usecase.m08_m09_erasure_coding
  * (réponse à la remarque des reviewers sur les seuils 0.5 / 0.8 arbitraires).
  *
  * Modèle : un fichier codé RS(k, m) est reconstructible tant qu'au moins `k` des `k + m`
- * hôtes sont joignables. Le score de fiabilité `p_i ∈ [0, 1]` de chaque hôte est pris comme
- * estimation de sa probabilité d'être joignable, et les hôtes sont supposés indépendants.
+ * hôtes sont joignables. `p_i ∈ [0, 1]` est la probabilité que l'hôte i soit joignable :
+ * l'appelant doit fournir une vraie probabilité, la disponibilité observée et bornée sous 1 de
+ * [PeerAvailabilityEstimator], jamais un score qui sature à 1 (sinon m = 1 et des fichiers
+ * perdus, voir la simulation de l'étape 5). Les hôtes sont supposés indépendants.
  * La disponibilité du fichier est alors la queue d'une loi de Poisson-binomiale :
  *
  *     A(k, m) = P( X ≥ k ),   X = Σ_{i=1..k+m} Bernoulli(p_i)

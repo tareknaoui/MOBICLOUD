@@ -6,6 +6,8 @@ import com.mobicloud.domain.repository.PeerRepository
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
 import javax.inject.Inject
+import kotlin.math.ln
+import kotlin.random.Random
 
 /**
  * Erreurs métier typées retournées par [SelectOptimalPeersUseCase].
@@ -33,6 +35,13 @@ sealed class PeerSelectionException(message: String) : Exception(message) {
     /** Le Flow de pairs n'a pas émis dans le délai imparti. */
     class PeerFlowTimeout :
         PeerSelectionException("Timeout : aucune liste de pairs reçue dans les 5 secondes.")
+
+    /** Cible de disponibilité hors d'atteinte avec les hôtes présents (mode refus uniquement). */
+    class AvailabilityTargetNotMet(val estimated: Double, val target: Double) :
+        PeerSelectionException(
+            "Disponibilité estimée ${"%.4f".format(estimated)} sous la cible ${"%.4f".format(target)} : " +
+            "pas assez d'hôtes assez disponibles."
+        )
 }
 
 data class OptimalPeersResult(
@@ -44,8 +53,22 @@ data class OptimalPeersResult(
     val availabilityTargetMet: Boolean = true
 )
 
+/**
+ * Choix des hôtes et de la parité d'un fichier.
+ *
+ * - Probabilité de chaque hôte : disponibilité observée ([PeerAvailabilityEstimator]), et non
+ *   plus le score composite batterie / uptime / réseau, qui n'est pas une probabilité et
+ *   sature à 1 (une seule parité, pertes de fichiers : simulation de l'étape 5).
+ * - Placement : tirage pondéré par la disponibilité (Efraimidis–Spirakis) au lieu des
+ *   k + m hôtes les mieux classés, qui recevaient un fragment de chaque fichier (R2-9 :
+ *   charge de 1,00 fragment par fichier sur le premier). Si ce tirage manque la cible alors
+ *   que les mieux classés l'atteignent, on garde les mieux classés : la disponibilité prime.
+ * - Cible non atteinte : meilleur effort signalé par [OptimalPeersResult.availabilityTargetMet],
+ *   ou refus ([PeerSelectionException.AvailabilityTargetNotMet]) si `refuseBelowTarget`.
+ */
 class SelectOptimalPeersUseCase @Inject constructor(
-    private val peerRepository: PeerRepository
+    private val peerRepository: PeerRepository,
+    private val availabilityEstimator: PeerAvailabilityEstimator
 ) {
     companion object {
         private const val PEER_FLOW_TIMEOUT_MS = 5_000L
@@ -54,6 +77,12 @@ class SelectOptimalPeersUseCase @Inject constructor(
     /** Disponibilité visée par fichier (voir [ParityPolicy]). */
     internal var targetAvailability: Double = ParityPolicy.DEFAULT_TARGET_AVAILABILITY
 
+    /** Source d'aléa du placement (remplaçable en test). */
+    internal var random: Random = Random.Default
+
+    /** Horloge (remplaçable en test). */
+    internal var clockMs: () -> Long = System::currentTimeMillis
+
     suspend operator fun invoke(
         fileSizeBytes: Long,
         baseK: Int = ParityPolicy.DEFAULT_K,
@@ -61,7 +90,9 @@ class SelectOptimalPeersUseCase @Inject constructor(
         // (round-robin) si le nombre de pairs est insuffisant pour une distribution 1:1.
         // CASSE la garantie de redondance Reed-Solomon -- si un pair a 2 fragments et meurt,
         // 2 fragments perdus, reconstruction impossible. Default false = production stricte.
-        allowDuplicatePeers: Boolean = false
+        allowDuplicatePeers: Boolean = false,
+        // Vrai : échoue (AvailabilityTargetNotMet) plutôt que d'envoyer sous la cible.
+        refuseBelowTarget: Boolean = false
     ): Result<OptimalPeersResult> = runCatching {
         // k = ParityPolicy.DEFAULT_K (4, valeur du mémoire) ; il faut au moins k + 1 hôtes.
         // Déféré 3 : guard baseK <= 0 → division par zéro évitée
@@ -122,46 +153,66 @@ class SelectOptimalPeersUseCase @Inject constructor(
             )
         }
         
-        // Trier par score de fiabilité décroissant
-        val sortedPeers = capablePeers.sortedByDescending { it.identity.reliabilityScore }
+        // Disponibilité observée de chaque hôte candidat (voir PeerAvailabilityEstimator).
+        val now = clockMs()
+        val availability = capablePeers.associate {
+            it.identity.nodeId to availabilityEstimator.availability(it.identity.nodeId, now)
+        }
+        fun p(peer: Peer): Double = availability.getValue(peer.identity.nodeId)
+
+        // Ordre « mieux classés d'abord » (égalités départagées par nodeId : déterministe).
+        val sortedPeers = capablePeers.sortedWith(
+            compareByDescending<Peer> { p(it) }.thenBy { it.identity.nodeId }
+        )
 
         // Parité dérivée d'une disponibilité cible (voir ParityPolicy) au lieu des anciens
         // seuils 0.5 / 0.8 sur le maillon faible : plus petit m tel que
-        // P(au moins K des K+m hôtes joignables) ≥ targetAvailability, avec les scores
-        // réels des hôtes qui seront choisis, et un surcoût borné à ×3 (m ≤ 2K).
-        // [P11-Fix] conservé : chaque score est borné dans [0, 1] par ParityPolicy.
+        // P(au moins K des K+m hôtes joignables) ≥ targetAvailability, avec les disponibilités
+        // des hôtes qui seront choisis, et un surcoût borné à ×3 (m ≤ 2K).
         val availableNodes = sortedPeers.size
         val maxParity = ParityPolicy.defaultMaxParity(baseK)
-        val rankedScores = when {
-            availableNodes > baseK -> sortedPeers.map { it.identity.reliabilityScore.toDouble() }
+        fun decide(order: List<Peer>) = ParityPolicy.minimalParity(
+            rankedScores = order.map { p(it) },
+            k = baseK,
+            target = targetAvailability,
+            maxParity = maxParity
+        )
+
+        val (order, decision) = when {
+            availableNodes > baseK -> {
+                val best = decide(sortedPeers)
+                val spreadOrder = weightedRandomOrder(capablePeers, ::p)
+                val spread = decide(spreadOrder)
+                // Le tirage pondéré est retenu s'il atteint la cible ; sinon les mieux classés.
+                if (spread.targetMet || !best.targetMet && spread.estimatedAvailability >= best.estimatedAvailability) {
+                    spreadOrder to spread
+                } else {
+                    sortedPeers to best
+                }
+            }
             // Mode test : les fragments sont répartis en round-robin ; on évalue la même
             // répartition (estimation optimiste, deux fragments sur un pair ne sont pas indépendants).
-            allowDuplicatePeers -> List(baseK + maxParity) { i ->
-                sortedPeers[i % availableNodes].identity.reliabilityScore.toDouble()
+            allowDuplicatePeers -> {
+                val slots = List(baseK + maxParity) { i -> sortedPeers[i % availableNodes] }
+                slots to decide(slots)
             }
             else -> throw PeerSelectionException.InsufficientRedundancyNodes(
                 available = availableNodes,
                 baseK = baseK
             )
         }
-        val decision = ParityPolicy.minimalParity(
-            rankedScores = rankedScores,
-            k = baseK,
-            target = targetAvailability,
-            maxParity = maxParity
-        )
+        if (refuseBelowTarget && !decision.targetMet) {
+            throw PeerSelectionException.AvailabilityTargetNotMet(
+                estimated = decision.estimatedAvailability,
+                target = targetAvailability
+            )
+        }
         val finalN = decision.parity
 
-        // Sélection finale
+        // Sélection finale. En mode duplication, `order` est déjà la répartition round-robin
+        // (ATTENTION : 2 fragments sur le même pair = perte simultanée si ce pair tombe).
         val totalFragments = baseK + finalN
-        val finalSelectedPeers = if (allowDuplicatePeers && sortedPeers.size < totalFragments) {
-            // Mode test : round-robin sur les pairs disponibles pour produire `totalFragments` slots.
-            // Les fragments seront distribues 1, 2, 3, ... vers peer[0], peer[1], peer[2], peer[0], ...
-            // ATTENTION : 2 fragments sur le meme pair = perte simultanee si ce pair tombe.
-            List(totalFragments) { i -> sortedPeers[i % sortedPeers.size] }
-        } else {
-            sortedPeers.take(totalFragments)
-        }
+        val finalSelectedPeers = order.take(totalFragments)
         val finalParams = ErasureParameters(k = baseK, n = finalN)
 
         OptimalPeersResult(
@@ -171,4 +222,14 @@ class SelectOptimalPeersUseCase @Inject constructor(
             availabilityTargetMet = decision.targetMet
         )
     }
+
+    /**
+     * Ordre aléatoire sans remise où un hôte de poids w passe devant avec une probabilité
+     * proportionnelle à w (Efraimidis–Spirakis : clé ln(u) / w, triée décroissante).
+     */
+    private fun weightedRandomOrder(peers: List<Peer>, weight: (Peer) -> Double): List<Peer> =
+        peers.map { peer ->
+            val u = 1.0 - random.nextDouble()           // dans ]0, 1]
+            peer to ln(u) / weight(peer).coerceAtLeast(1e-9)
+        }.sortedByDescending { it.second }.map { it.first }
 }

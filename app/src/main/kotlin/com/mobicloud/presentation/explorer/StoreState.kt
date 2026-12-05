@@ -16,7 +16,12 @@ sealed class StoreState {
             val confirmed: Int get() = confirmedIndices.size
         }
     }
-    data class Success(val entry: CatalogEntry, val nodeCount: Int) : StoreState()
+    data class Success(
+        val entry: CatalogEntry,
+        val nodeCount: Int,
+        /** Disponibilité estimée si elle est sous la cible (envoi en meilleur effort), sinon null. */
+        val belowTargetAvailability: Double? = null
+    ) : StoreState()
     data class Error(val message: String) : StoreState()
     object Cancelled : StoreState()
 }

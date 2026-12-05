@@ -138,6 +138,7 @@ class MobicloudP2PService : Service() {
     @Inject lateinit var memberSnapshotCacheUseCase: MemberSnapshotCacheUseCase
     @Inject lateinit var memberHeartbeatUseCase: MemberHeartbeatUseCase
     @Inject lateinit var memberDao: MemberDao
+    @Inject lateinit var peerAvailabilitySampler: com.mobicloud.domain.usecase.m08_m09_erasure_coding.PeerAvailabilitySampler
 
     // Accessible uniquement via abdicate() — @Volatile garantit la visibilité inter-thread
     @Volatile
@@ -269,6 +270,10 @@ class MobicloudP2PService : Service() {
             }
 
             val identity = identityResult.getOrNull() ?: return@launch
+
+            // Disponibilité observée des pairs (un échantillon / 15 min), lue par
+            // SelectOptimalPeersUseCase pour calculer la parité (ParityPolicy).
+            launch { peerAvailabilitySampler.run() }
 
             // Architecture relay-only : handler Gossip câblé sur le canal relay (plus de TCP).
             gossipRelayChannel.gossipHandler = gossipSyncUseCase

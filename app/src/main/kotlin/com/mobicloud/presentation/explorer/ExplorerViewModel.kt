@@ -402,7 +402,13 @@ class ExplorerViewModel @Inject constructor(
                             _createdEmptyFolders.update { it - folder }
                         }
                         val updatedEntry = if (folder != null) entry.copy(folderPath = folder) else entry
-                        _storeState.value = StoreState.Success(updatedEntry, entry.fragmentLocations.size)
+                        _storeState.value = StoreState.Success(
+                            updatedEntry,
+                            entry.fragmentLocations.size,
+                            // Envoi en meilleur effort : on signale la disponibilité estimée.
+                            belowTargetAvailability = optimalResult.estimatedAvailability
+                                ?.takeIf { !optimalResult.availabilityTargetMet }
+                        )
                         // Best-effort : announce fragment map to relay dashboard
                         val uploaderNodeId = securityRepository.getIdentity().getOrNull()?.nodeId ?: ""
                         relayRepository.announceFragments(updatedEntry, uploaderNodeId)

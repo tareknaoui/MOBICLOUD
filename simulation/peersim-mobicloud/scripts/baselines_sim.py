@@ -58,7 +58,13 @@ BASE = {
     "mobi_oracle": dict(n=None, k=K_MOBI, place="score", lookup="index", score="oracle"),
     "mobi_noisy":  dict(n=None, k=K_MOBI, place="score", lookup="index", score="noisy"),
     "mobi_hist":   dict(n=None, k=K_MOBI, place="score", lookup="index", score="hist"),
+    # Correctif applique a l'application (PeerAvailabilityEstimator + SelectOptimalPeersUseCase) :
+    # disponibilite observee bornee a 0.99, marge de churn 0.025, placement pondere
+    # (Efraimidis-Spirakis) avec repli sur les mieux classes si le tirage manque la cible.
+    "mobi_fix":    dict(n=None, k=K_MOBI, place="wspread", lookup="index", score="histfix"),
 }
+FIX_CAP = 0.99
+FIX_MARGIN = 0.025
 
 
 def draw_p(dist, rng, size):
@@ -122,7 +128,8 @@ def make_trace(dist, churn, n, seed):
             seen -= old
         hist[t] = (on_cnt + 1) / (seen + 2)
     return dict(online=online, depart=depart, ring0=ring, T=T, t0=t0,
-                scores=dict(oracle=ptrue, noisy=noisy, hist=hist))
+                scores=dict(oracle=ptrue, noisy=noisy, hist=hist,
+                            histfix=np.minimum(hist, FIX_CAP) * (1 - FIX_MARGIN)))
 
 
 def pb_tail(ps, k):
@@ -174,12 +181,35 @@ def run_scheme(name, tr, n_nodes, seed):
             return int(rng.choice(cand))
         if sc["place"] == "score":
             return int(cand[np.argmax(S[t][cand])])
+        if sc["place"] == "wspread":
+            w = S[t][cand]
+            return int(rng.choice(cand, p=w / w.sum()))
         return int(cand[np.argmin((ring[cand] - keys[f]) % 1.0)])
 
     width = 3 * K_MOBI if sc["n"] is None else sc["n"]
     nfr = np.zeros(files, dtype=int)
     holder = np.full((files, width), -1, dtype=int)
     for f in range(files):
+        if sc["place"] == "wspread":
+            cand = eligible(t0, None)
+            w = S[t0][cand]
+            spread = cand[np.argsort(-(np.log(1.0 - rng.random(len(cand))) / w))]
+            best = cand[np.argsort(-w)]
+            m_s = minimal_parity(S[t0][spread], k)
+            a_s = pb_tail(S[t0][spread][:k + m_s], k)
+            m_b = minimal_parity(S[t0][best], k)
+            a_b = pb_tail(S[t0][best][:k + m_b], k)
+            order, m = (spread, m_s) if (a_s >= TARGET or (a_b < TARGET and a_s >= a_b)) else (best, m_b)
+            nfr[f] = k + m
+            s = 0
+            for h in order:
+                if s == nfr[f]:
+                    break
+                if used[h] + frag_mb <= CAP_MB:
+                    holder[f, s] = h
+                    used[h] += frag_mb
+                    s += 1
+            continue
         if sc["n"] is None:
             cand = eligible(t0, None)
             ranked = cand[np.argsort(-S[t0][cand])]

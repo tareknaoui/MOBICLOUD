@@ -15,6 +15,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import kotlin.random.Random
 
 class SelectOptimalPeersUseCaseTest {
 
@@ -25,10 +26,18 @@ class SelectOptimalPeersUseCaseTest {
     private val FILE_10_MB = 10L * 1024 * 1024
     private val MARGIN_100_MB = 100L * 1024 * 1024
 
+    /** Disponibilité renvoyée par l'estimateur pour chaque nodeId (par défaut : le score du pair). */
+    private val availabilityById = mutableMapOf<String, Double>()
+
     @Before
     fun setUp() {
         peerRepository = mockk()
-        useCase = SelectOptimalPeersUseCase(peerRepository)
+        val estimator = mockk<PeerAvailabilityEstimator>()
+        every { estimator.availability(any(), any()) } answers {
+            availabilityById.getValue(firstArg())
+        }
+        useCase = SelectOptimalPeersUseCase(peerRepository, estimator)
+        useCase.random = Random(42)
     }
 
     // ─── Helpers ────────────────────────────────────────────────────────────────
@@ -38,7 +47,8 @@ class SelectOptimalPeersUseCaseTest {
         id: String,
         score: Float = 0.9f,
         freeBytes: Long = MARGIN_100_MB + 10_000_000L,  // bien au-dessus du seuil par défaut
-        active: Boolean = true
+        active: Boolean = true,
+        availability: Double = score.toDouble()
     ) = Peer(
         identity = NodeIdentity(id, ByteArray(65), reliabilityScore = score),
         lastSeenTimestampMs = System.currentTimeMillis(),
@@ -47,7 +57,7 @@ class SelectOptimalPeersUseCaseTest {
         port = 9000,
         isActive = active,
         freeStorageBytes = freeBytes
-    )
+    ).also { availabilityById[id] = availability }
 
     // ─── D3 : guard baseK <= 0 ───────────────────────────────────────────────
 
@@ -251,28 +261,98 @@ class SelectOptimalPeersUseCaseTest {
     }
 
     @Test
-    fun `sélection triée par score de fiabilité décroissant`() = runTest {
-        // Peers avec des scores variés → les meilleurs doivent être sélectionnés en premier
-        val peers = listOf(
-            makePeer("low_score", score = 0.1f),
-            makePeer("high_score_1", score = 0.99f),
-            makePeer("mid_score", score = 0.5f),
-            makePeer("high_score_2", score = 0.95f),
-            makePeer("very_low", score = 0.05f),
-            makePeer("high_score_3", score = 0.98f),
-        )
+    fun `le score composite n entre plus dans la parité`() = runTest {
+        // Score composite saturé à 1.0 (téléphone chargé, Wi-Fi, allumé depuis 24 h) mais
+        // disponibilité observée de 0.9 : la parité suit la disponibilité (N = 4), pas le score
+        // (avec p = 1 l'ancien code prenait N = 1).
+        val peers = (1..20).map { makePeer("peer_$it", score = 1.0f, availability = 0.9) }
         every { peerRepository.peers } returns MutableStateFlow(peers)
 
-        val result = useCase(FILE_10_MB, baseK = 4)
-        assertTrue(result.isSuccess)
-        val selected = result.getOrThrow().selectedPeers
-        // Les pairs sélectionnés doivent être triés par score décroissant
-        val scores = selected.map { it.identity.reliabilityScore }
-        assertEquals("Les scores doivent être triés par ordre décroissant", scores.sortedDescending(), scores)
-        // Les 3 "high_score" doivent être dans la sélection
-        assertTrue(selected.any { it.identity.nodeId == "high_score_1" })
-        assertTrue(selected.any { it.identity.nodeId == "high_score_2" })
-        assertTrue(selected.any { it.identity.nodeId == "high_score_3" })
+        val r = useCase(FILE_10_MB, baseK = 4).getOrThrow()
+        assertEquals(4, r.params.n)
+        assertTrue(r.availabilityTargetMet)
+    }
+
+    @Test
+    fun `le placement répartit la charge au lieu de toujours prendre les mêmes hôtes`() = runTest {
+        // 20 hôtes identiques à 0.9 : chaque fichier prend 8 hôtes. Les « 8 premiers » recevaient
+        // un fragment de chaque fichier (charge 1.00, R2-9) ; le tirage vise 8/20 = 0.40.
+        val peers = (1..20).map { makePeer("peer_$it", availability = 0.9) }
+        every { peerRepository.peers } returns MutableStateFlow(peers)
+
+        val files = 2000
+        val load = mutableMapOf<String, Int>()
+        repeat(files) {
+            val r = useCase(FILE_10_MB, baseK = 4).getOrThrow()
+            assertTrue(r.availabilityTargetMet)
+            assertEquals("un hôte au plus une fois par fichier",
+                r.selectedPeers.size, r.selectedPeers.map { it.identity.nodeId }.toSet().size)
+            r.selectedPeers.forEach { load.merge(it.identity.nodeId, 1, Int::plus) }
+        }
+        val maxShare = load.values.max().toDouble() / files
+        val minShare = load.values.min().toDouble() / files
+        assertEquals("tous les hôtes servent", 20, load.size)
+        assertTrue("charge max $maxShare attendue ≈ 0.40", maxShare < 0.46)
+        assertTrue("charge min $minShare attendue ≈ 0.40", minShare > 0.34)
+    }
+
+    @Test
+    fun `le tirage favorise les hôtes plus disponibles`() = runTest {
+        val good = (1..10).map { makePeer("good_$it", availability = 0.98) }
+        val fair = (1..10).map { makePeer("fair_$it", availability = 0.6) }
+        every { peerRepository.peers } returns MutableStateFlow(good + fair)
+
+        var goodCount = 0
+        var fairCount = 0
+        repeat(1000) {
+            val r = useCase(FILE_10_MB, baseK = 4).getOrThrow()
+            assertTrue(r.availabilityTargetMet)
+            r.selectedPeers.forEach { if (it.identity.nodeId.startsWith("good")) goodCount++ else fairCount++ }
+        }
+        assertTrue("good=$goodCount fair=$fairCount", goodCount > fairCount)
+        assertTrue("les hôtes moins disponibles servent aussi", fairCount > 0)
+    }
+
+    @Test
+    fun `si le tirage manque la cible les hôtes les mieux classés sont gardés`() = runTest {
+        // 6 hôtes très disponibles, 30 médiocres : un tirage qui prend des médiocres manque la
+        // cible même à N = 2K, les 6 meilleurs l'atteignent. La cible doit toujours être tenue.
+        val top = (1..6).map { makePeer("top_$it", availability = 0.99) }
+        val poor = (1..30).map { makePeer("poor_$it", availability = 0.2) }
+        every { peerRepository.peers } returns MutableStateFlow(top + poor)
+        val bestOnly = ParityPolicy.minimalParity(List(6) { 0.99 } + List(30) { 0.2 }, k = 4)
+        assertTrue("prérequis : les meilleurs atteignent la cible", bestOnly.targetMet)
+
+        repeat(300) {
+            val r = useCase(FILE_10_MB, baseK = 4).getOrThrow()
+            assertTrue("cible tenue (A = ${r.estimatedAvailability})", r.availabilityTargetMet)
+        }
+    }
+
+    @Test
+    fun `cible hors d atteinte - meilleur effort par défaut, refus sur demande`() = runTest {
+        // 7 hôtes à 0.6 : N = 3 au plus, A < 0.999.
+        val peers = (1..7).map { makePeer("peer_$it", availability = 0.6) }
+        every { peerRepository.peers } returns MutableStateFlow(peers)
+
+        val bestEffort = useCase(FILE_10_MB, baseK = 4).getOrThrow()
+        assertFalse(bestEffort.availabilityTargetMet)
+        assertEquals(7, bestEffort.selectedPeers.size)
+
+        val refused = useCase(FILE_10_MB, baseK = 4, refuseBelowTarget = true)
+        val e = refused.exceptionOrNull()
+        assertTrue("attendu AvailabilityTargetNotMet, reçu $e", e is PeerSelectionException.AvailabilityTargetNotMet)
+        e as PeerSelectionException.AvailabilityTargetNotMet
+        assertEquals(bestEffort.estimatedAvailability!!, e.estimated, 1e-12)
+        assertEquals(0.999, e.target, 0.0)
+    }
+
+    @Test
+    fun `refus sur demande sans effet quand la cible est atteinte`() = runTest {
+        val peers = (1..20).map { makePeer("peer_$it", availability = 0.9) }
+        every { peerRepository.peers } returns MutableStateFlow(peers)
+        val r = useCase(FILE_10_MB, baseK = 4, refuseBelowTarget = true).getOrThrow()
+        assertTrue(r.availabilityTargetMet)
     }
 
     @Test
