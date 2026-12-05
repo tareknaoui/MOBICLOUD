@@ -90,6 +90,8 @@
             <intent-filter>
                 <action android:name="com.mobicloud.action.RUN_EXPERIMENT" />
                 <action android:name="com.mobicloud.action.STOP_EXPERIMENT" />
+                <action android:name="com.mobicloud.action.FORCE_AVAILABILITY" />
+                <action android:name="com.mobicloud.action.CLEAR_AVAILABILITY" />
             </intent-filter>
         </receiver>
 

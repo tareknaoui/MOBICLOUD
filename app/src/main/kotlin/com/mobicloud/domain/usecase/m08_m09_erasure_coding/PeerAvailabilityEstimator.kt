@@ -59,6 +59,28 @@ class PeerAvailabilityEstimator @Inject constructor() {
     private val history = HashMap<String, ArrayDeque<HourBucket>>()
 
     /**
+     * Disponibilités imposées pour les campagnes sur banc (R1-5), en mémoire seulement.
+     * Sur 7 téléphones toujours allumés, l'estimation observée reste haute et la parité au
+     * minimum : forcer des valeurs fait parcourir les paliers de [ParityPolicy].
+     * Activé uniquement par `ExperimentCommandReceiver` (adb) en build debug ; perdu au redémarrage.
+     */
+    @Volatile
+    private var forced: AvailabilityOverride? = null
+
+    /** Remplace l'estimation par [override] (voir [AvailabilityOverride]). */
+    fun forceAvailability(override: AvailabilityOverride) {
+        forced = override
+    }
+
+    /** Revient à l'estimation observée. */
+    fun clearForcedAvailability() {
+        forced = null
+    }
+
+    /** Forçage en cours, ou null. */
+    fun forcedAvailability(): AvailabilityOverride? = forced
+
+    /**
      * Enregistre un échantillon pour tous les pairs suivis : joignable si présent et actif dans
      * [peers], injoignable sinon (y compris un pair sorti de la liste).
      *
@@ -89,8 +111,12 @@ class PeerAvailabilityEstimator @Inject constructor() {
         return true
     }
 
-    /** Disponibilité estimée de [nodeId] (voir l'en-tête), dans ]0, [MAX_AVAILABILITY]]. */
+    /**
+     * Disponibilité estimée de [nodeId] (voir l'en-tête), dans ]0, [MAX_AVAILABILITY]] ; la
+     * valeur imposée si un forçage de banc la couvre ([forceAvailability]).
+     */
     fun availability(nodeId: String, nowMs: Long): Double {
+        forced?.valueFor(nodeId)?.let { return it }
         val (online, total) = counts(nodeId, nowMs)
         val raw = (online + PRIOR_ONLINE) / (total + PRIOR_TOTAL)
         return minOf(raw, MAX_AVAILABILITY) * (1.0 - CHURN_MARGIN)
@@ -171,4 +197,55 @@ data class AvailabilitySnapshot(
 interface AvailabilityHistoryStore {
     suspend fun load(): AvailabilitySnapshot?
     suspend fun save(snapshot: AvailabilitySnapshot)
+}
+
+/**
+ * Disponibilités imposées sur banc : [perNode] par préfixe d'identifiant de nœud (au moins
+ * [MIN_PREFIX] caractères, comme dans les journaux), sinon [default] pour tous les autres pairs
+ * (null : estimation observée). Valeurs dans [0, [PeerAvailabilityEstimator.MAX_AVAILABILITY]],
+ * utilisées telles quelles (sans marge de churn) pour que l'opérateur sache quelle valeur
+ * [ParityPolicy] reçoit.
+ */
+data class AvailabilityOverride(
+    val perNode: Map<String, Double> = emptyMap(),
+    val default: Double? = null
+) {
+    init {
+        require(perNode.isNotEmpty() || default != null) { "forçage vide" }
+        for ((prefix, value) in perNode) {
+            require(prefix.length >= MIN_PREFIX && prefix.all { it in '0'..'9' || it in 'a'..'f' }) {
+                "préfixe de nodeId invalide : '$prefix' ($MIN_PREFIX caractères hexadécimaux minuscules au moins)"
+            }
+            requireValue(value)
+        }
+        default?.let(::requireValue)
+    }
+
+    fun valueFor(nodeId: String): Double? =
+        perNode.entries.firstOrNull { nodeId.startsWith(it.key) }?.value ?: default
+
+    private fun requireValue(v: Double) =
+        require(v in 0.0..PeerAvailabilityEstimator.MAX_AVAILABILITY) {
+            "disponibilité hors de [0, ${PeerAvailabilityEstimator.MAX_AVAILABILITY}] : $v"
+        }
+
+    companion object {
+        const val MIN_PREFIX = 8
+
+        /**
+         * Lit `"3f2a9c01=0.6,a487f978=0.95"` (séparateurs `,` ou `;`, `=` ou `:`) et une valeur
+         * par défaut optionnelle. Lève IllegalArgumentException si un élément est mal formé.
+         */
+        fun parse(spec: String?, default: Double?): AvailabilityOverride {
+            val perNode = LinkedHashMap<String, Double>()
+            spec?.split(',', ';')?.map { it.trim() }?.filter { it.isNotEmpty() }?.forEach { item ->
+                val parts = item.split('=', ':').map { it.trim() }
+                require(parts.size == 2) { "élément mal formé : '$item' (attendu nodeId=valeur)" }
+                val value = parts[1].toDoubleOrNull()
+                    ?: throw IllegalArgumentException("valeur non numérique : '$item'")
+                perNode[parts[0].lowercase()] = value
+            }
+            return AvailabilityOverride(perNode, default)
+        }
+    }
 }

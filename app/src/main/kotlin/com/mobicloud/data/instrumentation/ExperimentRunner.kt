@@ -4,10 +4,13 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import com.mobicloud.compose.BuildConfig
 import com.mobicloud.domain.usecase.experiments.ExperimentConfig
 import com.mobicloud.domain.usecase.experiments.MeasurementSink
 import com.mobicloud.domain.usecase.experiments.RunExperimentUseCase
+import com.mobicloud.domain.usecase.m08_m09_erasure_coding.AvailabilityOverride
 import com.mobicloud.domain.usecase.m08_m09_erasure_coding.ParityPolicy
+import com.mobicloud.domain.usecase.m08_m09_erasure_coding.PeerAvailabilityEstimator
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -69,11 +72,19 @@ class ExperimentRunner @Inject constructor(
  * adb shell am broadcast -n com.mobicloud/com.mobicloud.data.instrumentation.ExperimentCommandReceiver \
  *   -a com.mobicloud.action.RUN_EXPERIMENT --es label wifi_10mb --ei size_kb 10240 --ei reps 30 \
  *   --ez round_trip true --ei k 2 --ei cooldown_s 5
+ *
+ * Paliers de parité (R1-5), **build debug seulement** : impose la disponibilité vue par
+ * [ParityPolicy] (par préfixe de nodeId d'au moins 8 caractères, et/ou une valeur pour tous
+ * les autres pairs), puis la rend à l'estimation observée. En mémoire : perdu au redémarrage.
+ *
+ * adb shell am broadcast -n com.mobicloud/com.mobicloud.data.instrumentation.ExperimentCommandReceiver  *   -a com.mobicloud.action.FORCE_AVAILABILITY --es availability "3f2a9c01=0.6,a487f978=0.95" --es default 0.7
+ * adb shell am broadcast -n com.mobicloud/com.mobicloud.data.instrumentation.ExperimentCommandReceiver  *   -a com.mobicloud.action.CLEAR_AVAILABILITY
  */
 @AndroidEntryPoint
 class ExperimentCommandReceiver : BroadcastReceiver() {
 
     @Inject lateinit var runner: ExperimentRunner
+    @Inject lateinit var availabilityEstimator: PeerAvailabilityEstimator
 
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
@@ -95,6 +106,14 @@ class ExperimentCommandReceiver : BroadcastReceiver() {
                 runner.start(config)
             }
             ACTION_STOP -> runner.stop()
+            ACTION_FORCE_AVAILABILITY, ACTION_CLEAR_AVAILABILITY -> {
+                if (!BuildConfig.DEBUG) {
+                    Log.w(ExperimentRunner.TAG, "AVAILABILITY refusé : réservé aux builds debug")
+                    return
+                }
+                handleAvailability(availabilityEstimator, intent.action, intent.getStringExtra(EXTRA_AVAILABILITY),
+                    intent.getStringExtra(EXTRA_DEFAULT_AVAILABILITY))
+            }
         }
     }
 
@@ -108,5 +127,40 @@ class ExperimentCommandReceiver : BroadcastReceiver() {
         const val EXTRA_ROUND_TRIP = "round_trip"
         const val EXTRA_K = "k"
         const val EXTRA_COOLDOWN_S = "cooldown_s"
+
+        const val ACTION_FORCE_AVAILABILITY = "com.mobicloud.action.FORCE_AVAILABILITY"
+        const val ACTION_CLEAR_AVAILABILITY = "com.mobicloud.action.CLEAR_AVAILABILITY"
+        const val EXTRA_AVAILABILITY = "availability"
+        const val EXTRA_DEFAULT_AVAILABILITY = "default"
+
+        /**
+         * Applique une commande de forçage. Séparé du récepteur pour être testé sans Android.
+         * @return le forçage en vigueur après la commande (null : estimation observée), ou
+         *   l'exception si les paramètres sont invalides (le forçage précédent est conservé).
+         */
+        internal fun handleAvailability(
+            estimator: PeerAvailabilityEstimator,
+            action: String?,
+            spec: String?,
+            defaultValue: String?
+        ): Result<AvailabilityOverride?> = runCatching {
+            when (action) {
+                ACTION_CLEAR_AVAILABILITY -> {
+                    estimator.clearForcedAvailability()
+                    Log.i(ExperimentRunner.TAG, "AVAILABILITY CLEARED : estimation observée")
+                    null
+                }
+                ACTION_FORCE_AVAILABILITY -> {
+                    val default = defaultValue?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                        it.toDoubleOrNull() ?: throw IllegalArgumentException("default non numérique : '$it'")
+                    }
+                    val override = AvailabilityOverride.parse(spec, default)
+                    estimator.forceAvailability(override)
+                    Log.i(ExperimentRunner.TAG, "AVAILABILITY FORCED perNode=${override.perNode} default=${override.default}")
+                    override
+                }
+                else -> throw IllegalArgumentException("action inconnue : $action")
+            }
+        }.onFailure { Log.e(ExperimentRunner.TAG, "AVAILABILITY ERROR : ${it.message}") }
     }
 }
