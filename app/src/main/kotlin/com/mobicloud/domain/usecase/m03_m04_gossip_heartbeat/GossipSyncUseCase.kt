@@ -27,7 +27,8 @@ import javax.inject.Singleton
 /**
  * Gossip anti-entropy du catalogue DHT (protocole v1, push-pull).
  *
- * Round initié par A vers B (fan-out fixe = 2 voisins aléatoires par cycle) :
+ * Round initié par A vers B, vers [fanOut] voisins aléatoires par cycle (φ, 2 par défaut,
+ * réglable à la compilation, voir `GOSSIP_FAN_OUT` dans app/build.gradle.kts) :
  *  1. A → B : BLOOM(A), filtre dimensionné pour fp ≈ 1 %, salé aléatoirement à ce round.
  *  2. B calcule D(A) = entrées de B absentes de BLOOM(A), c.-à-d. ce qui manque à A.
  *  3. B → A : DELTA_REQ { push = D(A), résumé de B }.
@@ -54,8 +55,11 @@ class GossipSyncUseCase @Inject constructor(
 ) : GossipIncomingHandler {
 
     companion object {
-        /** Fan-out fixe (choix énergétique, cf. évaluation). */
+        /** Fan-out φ par défaut (choix énergétique, cf. évaluation). */
         const val FAN_OUT = 2
+
+        /** Borne de φ : au-delà, le coût radio croît sans gain de convergence mesurable. */
+        const val MAX_FAN_OUT = 16
         private const val DELTA_REQUEST_TIMEOUT_MS = 3000L
 
         const val PROTOCOL_VERSION = 1
@@ -76,6 +80,17 @@ class GossipSyncUseCase @Inject constructor(
 
     private val secureRandom = SecureRandom()
     private val incomingRounds = AtomicLong(0)
+
+    /**
+     * φ : nombre de voisins contactés par cycle. Valeur de la compilation (`BuildConfig.GOSSIP_FAN_OUT`),
+     * modifiable à l'exécution (campagnes de mesure, tests). Toujours dans 1..[MAX_FAN_OUT].
+     */
+    @Volatile
+    var fanOut: Int = com.mobicloud.compose.BuildConfig.GOSSIP_FAN_OUT.coerceIn(1, MAX_FAN_OUT)
+        set(value) {
+            require(value in 1..MAX_FAN_OUT) { "fanOut doit être dans 1..$MAX_FAN_OUT, reçu $value" }
+            field = value
+        }
 
     suspend fun runGossipCycle(): Result<Unit> = withContext(Dispatchers.Default) {
         try {
@@ -105,7 +120,7 @@ class GossipSyncUseCase @Inject constructor(
             )
 
             // F3: fan-out best-effort — continuer même si un pair est injoignable
-            val neighbors = selectRandomNeighbors(activePeers, FAN_OUT)
+            val neighbors = selectRandomNeighbors(activePeers, fanOut)
             var lastFailure: Throwable? = null
             for (peer in neighbors) {
                 val nodeId = peer.identity.nodeId
@@ -331,7 +346,7 @@ class GossipSyncUseCase @Inject constructor(
             }
         }
 
-    internal fun selectRandomNeighbors(peers: List<com.mobicloud.domain.models.Peer>, count: Int = FAN_OUT): List<com.mobicloud.domain.models.Peer> {
+    internal fun selectRandomNeighbors(peers: List<com.mobicloud.domain.models.Peer>, count: Int = fanOut): List<com.mobicloud.domain.models.Peer> {
         return peers.shuffled().take(count)
     }
 

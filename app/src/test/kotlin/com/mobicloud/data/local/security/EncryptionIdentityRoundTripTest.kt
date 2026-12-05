@@ -62,7 +62,7 @@ class EncryptionIdentityRoundTripTest {
         )
 
         // Story 6.3 path : décode via la même clé privée (issue d'EncryptionIdentity)
-        val unwrapped = unwrapFileMasterKey(wrapped, kp.private)
+        val unwrapped = unwrapFileMasterKey(wrapped, kp.private, fileId = "f".repeat(64))  // enveloppe v1 : sans AAD
 
         assertArrayEquals(
             "le déchiffrement ECIES doit reproduire la fileMasterKey originale",

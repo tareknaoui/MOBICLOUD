@@ -1,5 +1,6 @@
 package com.mobicloud.domain.usecase.m08_m09_erasure_coding
 
+import com.mobicloud.domain.models.WrappedFileMasterKey
 import android.content.Context
 import com.mobicloud.core.erasure.PureKotlinErasureCodec
 import com.mobicloud.core.security.FileEnvelopeCipher
@@ -186,7 +187,7 @@ class EncryptThenEncodeTest {
         val fileA = Random(11).nextBytes(1_000)
         val idA = sha256Hex(fileA)
         val sealed = cipher.seal(fileA, owner.public.encoded, idA)
-        val key = com.mobicloud.core.security.unwrapFileMasterKey(sealed.wrappedFileMasterKey, owner.private)
+        val key = com.mobicloud.core.security.unwrapFileMasterKey(sealed.wrappedFileMasterKey, owner.private, idA)
 
         assertArrayEquals(fileA, cipher.open(sealed.ciphertext, sealed.nonce, key, idA, 1_000L))
         // Chiffré de A présenté sous l'entrée d'un autre fichier, ou avec une autre taille : rejet.
@@ -195,5 +196,52 @@ class EncryptThenEncodeTest {
             val rejected = runCatching { cipher.open(sealed.ciphertext, sealed.nonce, key, id, size) }
             assertTrue("($id, $size) devrait être rejeté", rejected.exceptionOrNull() is java.security.GeneralSecurityException)
         }
+    }
+
+    @Test
+    fun `the wrapped master key is bound to its file id (v2)`() {
+        val cipher = FileEnvelopeCipher()
+        val fileA = Random(21).nextBytes(500)
+        val idA = sha256Hex(fileA)
+        val sealed = cipher.seal(fileA, owner.public.encoded, idA)
+        assertEquals(WrappedFileMasterKey.VERSION_BOUND, sealed.wrappedFileMasterKey.version)
+
+        // Enveloppe de A recopiée sous l'entrée d'un autre fichier : rejet.
+        val otherId = sha256Hex(Random(22).nextBytes(500))
+        val rejected = runCatching {
+            com.mobicloud.core.security.unwrapFileMasterKey(sealed.wrappedFileMasterKey, owner.private, otherId)
+        }
+        assertTrue(rejected.exceptionOrNull() is java.security.GeneralSecurityException)
+        // Clé éphémère remplacée : rejet (elle fait partie de l'AAD).
+        val otherEph = java.security.KeyPairGenerator.getInstance("EC")
+            .apply { initialize(java.security.spec.ECGenParameterSpec("secp256r1")) }.generateKeyPair().public.encoded
+        val swapped = sealed.wrappedFileMasterKey.copy(ephemeralPublicKeyBytes = otherEph)
+        assertTrue(runCatching {
+            com.mobicloud.core.security.unwrapFileMasterKey(swapped, owner.private, idA)
+        }.exceptionOrNull() is java.security.GeneralSecurityException)
+        // Version inconnue : rejet.
+        assertTrue(runCatching {
+            com.mobicloud.core.security.unwrapFileMasterKey(sealed.wrappedFileMasterKey.copy(version = 3), owner.private, idA)
+        }.exceptionOrNull() is java.security.GeneralSecurityException)
+        // Version abaissée à 1 : l'enveloppe a été faite avec AAD, le tag ne passe pas sans.
+        assertTrue(runCatching {
+            com.mobicloud.core.security.unwrapFileMasterKey(sealed.wrappedFileMasterKey.copy(version = 1), owner.private, idA)
+        }.exceptionOrNull() is java.security.GeneralSecurityException)
+    }
+
+    @Test
+    fun `the v2 wrapped key survives the catalog JSON round trip, legacy JSON decodes as v1`() {
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        val file = Random(23).nextBytes(300)
+        val id = sha256Hex(file)
+        val wrapped = FileEnvelopeCipher().seal(file, owner.public.encoded, id).wrappedFileMasterKey
+        val back = json.decodeFromString(WrappedFileMasterKey.serializer(),
+            json.encodeToString(WrappedFileMasterKey.serializer(), wrapped))
+        assertEquals(wrapped, back)
+
+        val legacyJson = json.encodeToString(WrappedFileMasterKey.serializer(), wrapped.copy(version = 1))
+            .also { assertTrue("v1 = valeur par défaut, non écrite", !it.contains("version")) }
+        assertEquals(WrappedFileMasterKey.VERSION_LEGACY,
+            json.decodeFromString(WrappedFileMasterKey.serializer(), legacyJson).version)
     }
 }

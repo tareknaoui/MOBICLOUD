@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -93,6 +94,34 @@ class GossipSyncUseCaseTest {
 
         assertTrue(result.isSuccess)
         coVerify(exactly = 0) { gossipOutboundPort.sendBloomGossip(any(), any()) }
+    }
+
+    @Test
+    fun `fan-out phi defaults to the build value 2 and can be changed`() = runTest {
+        assertEquals(2, useCase.fanOut)
+        assertEquals(com.mobicloud.compose.BuildConfig.GOSSIP_FAN_OUT, useCase.fanOut)
+
+        val peers = (1..6).map { peer("$it") }
+        every { peerRepository.peers } returns MutableStateFlow(peers)
+        coEvery { dhtRepository.observeAllEntries() } returns flowOf(emptyList())
+        coEvery { gossipOutboundPort.sendBloomGossip(any(), any()) } returns Result.success(Unit)
+
+        useCase.fanOut = 4
+        useCase.runGossipCycle()
+        coVerify(exactly = 4) { gossipOutboundPort.sendBloomGossip(any(), any()) }
+
+        // φ supérieur au nombre de pairs actifs : chacun est contacté une seule fois.
+        useCase.fanOut = 10
+        useCase.runGossipCycle()
+        coVerify(exactly = 4 + 6) { gossipOutboundPort.sendBloomGossip(any(), any()) }
+    }
+
+    @Test
+    fun `fan-out phi outside 1 to 16 is rejected`() {
+        for (bad in listOf(0, -1, 17)) {
+            assertThrows(IllegalArgumentException::class.java) { useCase.fanOut = bad }
+        }
+        assertEquals(2, useCase.fanOut)
     }
 
     // Test 6 : fan-out = 2 — exactement 2 pairs sélectionnés parmi 3

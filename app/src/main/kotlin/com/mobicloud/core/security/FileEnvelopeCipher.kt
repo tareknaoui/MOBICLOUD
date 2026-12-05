@@ -50,7 +50,7 @@ class FileEnvelopeCipher @Inject constructor() {
                     doFinal(plaintext)
                 }
             }
-            val wrapped = wrapFileMasterKey(fileMasterKey, recipientPublicKeyBytes, secureRandom)
+            val wrapped = wrapFileMasterKey(fileMasterKey, recipientPublicKeyBytes, fileId, secureRandom)
             return SealedFile(ciphertext, nonce, wrapped)
         } finally {
             fileMasterKey.fill(0)
