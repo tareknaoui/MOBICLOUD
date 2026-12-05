@@ -44,6 +44,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import com.mobicloud.core.security.RecoveryCodeCipher
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
@@ -70,6 +74,8 @@ fun SettingsScreen(
     val showWarning by viewModel.showWarningDialog.collectAsStateWithLifecycle()
     val recoveryCode by viewModel.recoveryCode.collectAsStateWithLifecycle()
     val exportError by viewModel.exportError.collectAsStateWithLifecycle()
+    val isExporting by viewModel.isExporting.collectAsStateWithLifecycle()
+    var showPassphraseDialog by remember { mutableStateOf(false) }
     val minBytes = HALF_GB
     val maxBytes = ((freeBytes * 0.80f).toLong()).coerceAtLeast(minBytes)
     val steps = (((maxBytes - minBytes) / HALF_GB).toInt() - 1).coerceAtLeast(0)
@@ -209,7 +215,7 @@ fun SettingsScreen(
                         Text("Recovery", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = Color(0xFF1C1C1E))
                     }
                     Text("Export your recovery code to restore your identity on a new device.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF8E8E93))
-                    TextButton(onClick = { viewModel.exportIdentity() }) {
+                    TextButton(onClick = { showPassphraseDialog = true }) {
                         Text("Show recovery code", color = Color(0xFF0A84FF))
                     }
                     TextButton(onClick = { onRestoreIdentity() }) {
@@ -218,6 +224,17 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    if (showPassphraseDialog) {
+        RecoveryPassphraseDialog(
+            isExporting = isExporting,
+            onConfirm = { passphrase ->
+                viewModel.exportIdentity(passphrase)
+                showPassphraseDialog = false
+            },
+            onDismiss = { showPassphraseDialog = false }
+        )
     }
 
     recoveryCode?.let { code ->
@@ -229,7 +246,8 @@ fun SettingsScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(
-                        "Write this code down or take a screenshot. It lets you restore your account on a new device.",
+                        "Keep this code somewhere safe. It only works with the passphrase you just chose: " +
+                            "without it, the code reveals nothing, and nobody can recover it for you.",
                         fontSize = 13.sp,
                         color = Color(0xFF8E8E93)
                     )
@@ -285,6 +303,64 @@ fun SettingsScreen(
             }
         )
     }
+}
+
+/**
+ * Saisie (deux fois) de la phrase de passe qui scelle le code de récupération.
+ * Le code contient les clés privées : sans phrase, il n'est plus exporté.
+ */
+@Composable
+private fun RecoveryPassphraseDialog(
+    isExporting: Boolean,
+    onConfirm: (CharArray) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var first by remember { mutableStateOf("") }
+    var second by remember { mutableStateOf("") }
+    val minLength = RecoveryCodeCipher.MIN_PASSPHRASE_LENGTH
+    val tooShort = first.length < minLength
+    val mismatch = second.isNotEmpty() && first != second
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Protect your recovery code", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    "Your recovery code contains your private keys. Choose a passphrase of at least " +
+                        "$minLength characters: it will be required to restore your account.",
+                    fontSize = 13.sp,
+                    color = Color(0xFF8E8E93)
+                )
+                OutlinedTextField(
+                    value = first,
+                    onValueChange = { first = it },
+                    label = { Text("Passphrase") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    isError = first.isNotEmpty() && tooShort,
+                    supportingText = { if (first.isNotEmpty() && tooShort) Text("At least $minLength characters") }
+                )
+                OutlinedTextField(
+                    value = second,
+                    onValueChange = { second = it },
+                    label = { Text("Confirm passphrase") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    isError = mismatch,
+                    supportingText = { if (mismatch) Text("Passphrases do not match") }
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !tooShort && first == second && !isExporting,
+                onClick = { onConfirm(first.toCharArray()) }
+            ) { Text("Create code", color = Color(0xFF0A84FF), fontWeight = FontWeight.SemiBold) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
 }
 
 private fun Long.toReadable(): String {

@@ -25,18 +25,23 @@ class RestoreIdentityViewModel @Inject constructor(
     private val _state = MutableStateFlow<RestoreState>(RestoreState.Idle)
     val state: StateFlow<RestoreState> = _state.asStateFlow()
 
-    fun restore(code: String) {
+    /** @param passphrase phrase de passe d'un code scellé (préfixe `MC2.`), effacée après usage. */
+    fun restore(code: String, passphrase: CharArray? = null) {
         if (code.isBlank()) {
             _state.value = RestoreState.Error("Le code de récupération est vide.")
             return
         }
         viewModelScope.launch {
             _state.value = RestoreState.Loading
-            importIdentityUseCase(code.trim())
-                .onSuccess {
-                    _state.value = RestoreState.Success
-                }
-                .onFailure { _state.value = RestoreState.Error(it.message ?: "Code invalide.") }
+            try {
+                importIdentityUseCase(code.trim(), passphrase)
+                    .onSuccess {
+                        _state.value = RestoreState.Success
+                    }
+                    .onFailure { _state.value = RestoreState.Error(it.message ?: "Code invalide.") }
+            } finally {
+                passphrase?.fill(' ')
+            }
         }
     }
 

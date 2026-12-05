@@ -1,7 +1,10 @@
 package com.mobicloud.domain.usecase.m00_identity
 
 import android.util.Base64
+import com.mobicloud.core.security.RecoveryCodeCipher
 import com.mobicloud.domain.models.CatalogEntry
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.mobicloud.domain.repository.CatalogRepository
 import com.mobicloud.domain.repository.IdentityRepository
 import com.mobicloud.domain.repository.SecurityRepository
@@ -21,13 +24,22 @@ private val lenientJson = Json { ignoreUnknownKeys = true }
  */
 data class ImportIdentityResult(val previousOwnerPubKeyHash: String?)
 
+/** Le code est scellé (préfixe `MC2.`) et aucune phrase de passe n'a été fournie. */
+class PassphraseRequiredException :
+    IllegalArgumentException("Ce code de récupération est protégé : saisissez sa phrase de passe.")
+
 @Singleton
 class ImportIdentityUseCase @Inject constructor(
     private val securityRepository: SecurityRepository,
     private val identityRepository: IdentityRepository,
     private val catalogRepository: CatalogRepository
 ) {
-    suspend operator fun invoke(code: String): Result<ImportIdentityResult> {
+    /**
+     * @param passphrase phrase de passe du code, obligatoire pour un code scellé (préfixe
+     *   `MC2.`, voir [ExportIdentityUseCase]). Les anciens codes en clair restent acceptés
+     *   sans phrase, pour ne pas bloquer un utilisateur qui en a noté un.
+     */
+    suspend operator fun invoke(code: String, passphrase: CharArray? = null): Result<ImportIdentityResult> {
         // Capturer l'ancienne identité avant de l'écraser — lecture SANS génération
         // (sinon un téléphone vierge fabriquerait un keypair jetable et déclencherait
         // un faux positif "données précédentes détectées").
@@ -36,9 +48,23 @@ class ImportIdentityUseCase @Inject constructor(
             ?.let { sha256Hex(it.publicKeyBytes) }
 
         // Decode full payload — may have 4 parts (keys only) or 5 parts (keys + catalog).
-        val decoded = runCatching {
-            Base64.decode(code.trim(), Base64.URL_SAFE).toString(Charsets.UTF_8)
-        }.getOrElse { return Result.failure(IllegalArgumentException("Code de récupération invalide.")) }
+        val trimmed = code.trim()
+        val decoded = if (trimmed.startsWith(RecoveryCodeCipher.PREFIX)) {
+            if (passphrase == null || passphrase.isEmpty()) {
+                return Result.failure(PassphraseRequiredException())
+            }
+            val blob = runCatching {
+                Base64.decode(trimmed.removePrefix(RecoveryCodeCipher.PREFIX), Base64.URL_SAFE)
+            }.getOrElse { return Result.failure(IllegalArgumentException("Code de récupération invalide.")) }
+            runCatching {
+                withContext(Dispatchers.Default) { RecoveryCodeCipher.open(blob, passphrase) }
+                    .toString(Charsets.UTF_8)
+            }.getOrElse { return Result.failure(it) }
+        } else {
+            runCatching {
+                Base64.decode(trimmed, Base64.URL_SAFE).toString(Charsets.UTF_8)
+            }.getOrElse { return Result.failure(IllegalArgumentException("Code de récupération invalide.")) }
+        }
 
         // Split with limit=5 so catalog JSON (part 5) is never broken on a hypothetical pipe.
         val parts = decoded.split("|", limit = 5)
