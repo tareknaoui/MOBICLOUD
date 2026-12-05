@@ -214,7 +214,7 @@ fun SettingsScreen(
                         Icon(imageVector = Icons.Outlined.Key, contentDescription = null, tint = Color(0xFF0A84FF), modifier = Modifier.size(24.dp))
                         Text("Recovery", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = Color(0xFF1C1C1E))
                     }
-                    Text("Export your recovery code to restore your identity on a new device.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF8E8E93))
+                    Text("Export your recovery code to recover your files on a new device.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF8E8E93))
                     TextButton(onClick = { showPassphraseDialog = true }) {
                         Text("Show recovery code", color = Color(0xFF0A84FF))
                     }

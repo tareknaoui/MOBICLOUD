@@ -10,7 +10,7 @@ import com.mobicloud.data.local.entity.FragmentLocationSnapshot
 import com.mobicloud.data.remote.SupabaseClient
 import com.mobicloud.data.remote.SupabaseIdentityRecord
 import com.mobicloud.domain.repository.CloudIdentityRepository
-import com.mobicloud.domain.repository.IdentityRepository
+import com.mobicloud.domain.usecase.m00_identity.RecoveryPayload
 import com.mobicloud.domain.repository.SecurityRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -29,7 +29,6 @@ import javax.inject.Singleton
 class CloudIdentityRepositoryImpl @Inject constructor(
     private val supabaseClient: SupabaseClient,
     private val securityRepository: SecurityRepository,
-    private val identityRepository: IdentityRepository,
     private val catalogDao: CatalogDao
 ) : CloudIdentityRepository {
 
@@ -37,7 +36,7 @@ class CloudIdentityRepositoryImpl @Inject constructor(
 
     override suspend fun registerAndBackup(email: String, password: String): Result<Unit> =
         withContext(Dispatchers.IO) {
-            val recoveryCode = securityRepository.exportRecoveryCode()
+            val recoveryCode = exportKeysPayload()
                 .getOrElse { return@withContext Result.failure(it) }
 
             val auth = supabaseClient.signUp(email, password)
@@ -48,7 +47,7 @@ class CloudIdentityRepositoryImpl @Inject constructor(
 
     override suspend fun loginAndBackup(email: String, password: String): Result<Unit> =
         withContext(Dispatchers.IO) {
-            val recoveryCode = securityRepository.exportRecoveryCode()
+            val recoveryCode = exportKeysPayload()
                 .getOrElse { return@withContext Result.failure(it) }
 
             val auth = supabaseClient.signIn(email, password)
@@ -68,10 +67,12 @@ class CloudIdentityRepositoryImpl @Inject constructor(
             val recoveryCode = decrypt(record.encrypted_identity, record.salt, record.iv, password)
                 .getOrElse { return@withContext Result.failure(it) }
 
-            val nodeIdentity = securityRepository.importFromRecoveryCode(recoveryCode)
+            // Seule la paire de chiffrement est restaurée : l'identité de ce téléphone (Keystore
+            // matériel) reste la sienne. Les anciennes sauvegardes (4 parties) sont lues aussi.
+            val keys = runCatching { RecoveryPayload.decode(recoveryCode).keys }
                 .getOrElse { return@withContext Result.failure(it) }
-
-            identityRepository.restoreIdentity(nodeIdentity)
+            securityRepository.importEncryptionKeys(keys)
+                .also { keys.wipe() }
                 .onFailure { return@withContext Result.failure(it) }
 
             // Restore file catalog if available
@@ -81,6 +82,12 @@ class CloudIdentityRepositoryImpl @Inject constructor(
             }
 
             Result.success(Unit)
+        }
+
+    /** Paire de chiffrement au format [RecoveryPayload] (sans catalogue : il est sauvegardé à part). */
+    private suspend fun exportKeysPayload(): Result<String> =
+        securityRepository.exportEncryptionKeys().map { keys ->
+            RecoveryPayload.encode(keys).also { keys.wipe() }
         }
 
     private suspend fun storeEncrypted(

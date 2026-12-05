@@ -1,6 +1,7 @@
 package com.mobicloud.domain.repository
 
 import com.mobicloud.domain.models.EncryptionIdentity
+import com.mobicloud.domain.models.EncryptionKeyMaterial
 import com.mobicloud.domain.models.NodeIdentity
 
 /**
@@ -59,14 +60,17 @@ interface SecurityRepository {
     suspend fun getEncryptionIdentity(): Result<EncryptionIdentity>
 
     /**
-     * Exporte un code de récupération contenant les clés logicielles (identité + chiffrement).
-     * Retourne une erreur si l'identité est uniquement hardware-backed (non exportable).
+     * Paire de clés de chiffrement (ECIES) à mettre dans un code de récupération : c'est elle
+     * qui ouvre les fichiers du propriétaire. L'identité (clé de signature) n'est pas exportée :
+     * elle vit dans le Keystore matériel, n'est pas extractible, et un nouveau téléphone garde
+     * la sienne.
      */
-    suspend fun exportRecoveryCode(): Result<String>
+    suspend fun exportEncryptionKeys(): Result<EncryptionKeyMaterial>
 
     /**
-     * Importe les clés depuis un code de récupération et les persiste dans EncryptedSharedPreferences.
-     * @return L'identité restaurée (nodeId + publicKeyBytes).
+     * Remplace la paire de clés de chiffrement locale par [material] (restauration sur un nouveau
+     * téléphone). Échoue sans rien écrire si la clé privée et la clé publique ne forment pas une
+     * paire. L'identité locale n'est pas modifiée.
      */
-    suspend fun importFromRecoveryCode(code: String): Result<NodeIdentity>
+    suspend fun importEncryptionKeys(material: EncryptionKeyMaterial): Result<Unit>
 }

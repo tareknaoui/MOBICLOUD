@@ -9,6 +9,7 @@ import android.util.Base64
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKeys
 import com.mobicloud.domain.models.EncryptionIdentity
+import com.mobicloud.domain.models.EncryptionKeyMaterial
 import com.mobicloud.domain.models.NodeIdentity
 import com.mobicloud.domain.repository.SecurityRepository
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -79,7 +80,7 @@ class KeystoreSecurityRepositoryImpl @Inject constructor(
     override suspend fun generateIdentity(): Result<NodeIdentity> = withContext(Dispatchers.IO) {
         // Guard: only skip if a software key already exists (exportable).
         // If only a hardware key exists (non-exportable), generate a software key so
-        // exportRecoveryCode() can work. Hardware key identity is abandoned at this point.
+        // it can be exported. Not called by the app: the identity comes from KeystoreManager.
         val prefs = getEncryptedPrefs()
         if (prefs.getString(PREF_KEY_PRIVATE, null) != null) {
             return@withContext getIdentity()
@@ -209,71 +210,45 @@ class KeystoreSecurityRepositoryImpl @Inject constructor(
         KeyFactory.getInstance(KeyProperties.KEY_ALGORITHM_EC)
             .generatePrivate(PKCS8EncodedKeySpec(pkcs8Bytes))
 
-    override suspend fun exportRecoveryCode(): Result<String> = withContext(Dispatchers.IO) {
-        try {
-            val prefs = getEncryptedPrefs()
-            // If no software identity key yet (hardware key from older install), generate one now.
-            if (prefs.getString(PREF_KEY_PRIVATE, null) == null) {
-                generateSoftwareFallback().getOrElse { return@withContext Result.failure(it) }
-            }
-            // If no encryption key yet, generate it now (auto-generates and persists).
-            if (prefs.getString(PREF_ENC_KEY_PRIVATE, null) == null) {
-                getEncryptionIdentity().getOrElse { return@withContext Result.failure(it) }
-            }
-            val identityPriv = prefs.getString(PREF_KEY_PRIVATE, null)
-                ?: return@withContext Result.failure(
-                    IllegalStateException("Échec de génération de la clé logicielle.")
-                )
-            val identityPub = prefs.getString(PREF_KEY_PUBLIC, null)
-                ?: return@withContext Result.failure(IllegalStateException("Clé publique introuvable."))
-            val encPriv = prefs.getString(PREF_ENC_KEY_PRIVATE, null)
-                ?: return@withContext Result.failure(IllegalStateException("Clé de chiffrement introuvable."))
-            val encPub = prefs.getString(PREF_ENC_KEY_PUBLIC, null)
-                ?: return@withContext Result.failure(IllegalStateException("Clé publique de chiffrement introuvable."))
-
-            val combined = "$identityPriv|$identityPub|$encPriv|$encPub"
-            val code = Base64.encodeToString(combined.toByteArray(Charsets.UTF_8), Base64.URL_SAFE or Base64.NO_WRAP)
-            Result.success(code)
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
-    }
-
-    override suspend fun importFromRecoveryCode(code: String): Result<NodeIdentity> = withContext(Dispatchers.IO) {
-        try {
-            val combined = Base64.decode(code.trim(), Base64.URL_SAFE).toString(Charsets.UTF_8)
-            val parts = combined.split("|")
-            if (parts.size != 4) return@withContext Result.failure(IllegalArgumentException("Code de récupération invalide."))
-
-            val (identityPriv, identityPub, encPriv, encPub) = parts
-
-            // Bug 4: validate keys before writing — fail fast with clear message
+    override suspend fun exportEncryptionKeys(): Result<EncryptionKeyMaterial> =
+        withContext(Dispatchers.IO) {
             runCatching {
-                decodePrivateKey(Base64.decode(identityPriv, Base64.NO_WRAP))
-                decodePrivateKey(Base64.decode(encPriv, Base64.NO_WRAP))
-            }.onFailure {
-                return@withContext Result.failure(IllegalArgumentException("Code invalide : clé privée corrompue."))
+                // Génère la paire au besoin (persistée), puis relit l'encodage stocké.
+                getEncryptionIdentity().getOrThrow()
+                val prefs = getEncryptedPrefs()
+                val priv = prefs.getString(PREF_ENC_KEY_PRIVATE, null)
+                    ?: throw IllegalStateException("Clé de chiffrement introuvable.")
+                val pub = prefs.getString(PREF_ENC_KEY_PUBLIC, null)
+                    ?: throw IllegalStateException("Clé publique de chiffrement introuvable.")
+                EncryptionKeyMaterial(
+                    privateKeyPkcs8 = Base64.decode(priv, Base64.NO_WRAP),
+                    publicKeyX509 = Base64.decode(pub, Base64.NO_WRAP)
+                )
             }
-
-            val identityPubBytes = Base64.decode(identityPub, Base64.NO_WRAP)
-            val nodeId = sha256Id(identityPubBytes)
-
-            // Bug 2: clear cache inside mutex so no concurrent coroutine recaches stale keys
-            encryptionIdentityMutex.withLock {
-                getEncryptedPrefs().edit()
-                    .putString(PREF_KEY_PRIVATE, identityPriv)
-                    .putString(PREF_KEY_PUBLIC, identityPub)
-                    .putString(PREF_ENC_KEY_PRIVATE, encPriv)
-                    .putString(PREF_ENC_KEY_PUBLIC, encPub)
-                    .commit()
-                cachedEncryptionIdentity = null
-            }
-
-            Result.success(NodeIdentity(nodeId = nodeId, publicKeyBytes = identityPubBytes))
-        } catch (e: Exception) {
-            Result.failure(e)
         }
-    }
+
+    override suspend fun importEncryptionKeys(material: EncryptionKeyMaterial): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                // Les deux moitiés doivent former une paire : on enveloppe une clé aléatoire pour la
+                // clé publique et on la rouvre avec la clé privée. Rien n'est écrit sinon.
+                val privateKey = runCatching { decodePrivateKey(material.privateKeyPkcs8) }
+                    .getOrElse { throw IllegalArgumentException("Code invalide : clé privée corrompue.") }
+                if (!com.mobicloud.core.security.encryptionKeyPairMatches(privateKey, material.publicKeyX509)) {
+                    throw IllegalArgumentException("Code invalide : les clés de chiffrement ne correspondent pas.")
+                }
+
+                // Cache vidé sous le mutex : aucune coroutine ne peut remettre l'ancienne paire en cache.
+                encryptionIdentityMutex.withLock {
+                    getEncryptedPrefs().edit()
+                        .putString(PREF_ENC_KEY_PRIVATE, Base64.encodeToString(material.privateKeyPkcs8, Base64.NO_WRAP))
+                        .putString(PREF_ENC_KEY_PUBLIC, Base64.encodeToString(material.publicKeyX509, Base64.NO_WRAP))
+                        .commit()
+                    cachedEncryptionIdentity = null
+                }
+                Unit
+            }
+        }
 
     override suspend fun signData(data: ByteArray): Result<ByteArray> = withContext(Dispatchers.IO) {
         try {

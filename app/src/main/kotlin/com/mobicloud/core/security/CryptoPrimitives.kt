@@ -92,3 +92,18 @@ internal fun wrapFileMasterKey(
         wrappingKey.fill(0)
     }
 }
+
+/**
+ * Vrai si [publicKeyX509] est la clé publique de [privateKey] : une clé aléatoire enveloppée pour
+ * la clé publique doit se rouvrir avec la clé privée. Utilisé avant d'importer une paire de clés
+ * de chiffrement depuis un code de récupération.
+ */
+internal fun encryptionKeyPairMatches(
+    privateKey: PrivateKey,
+    publicKeyX509: ByteArray,
+    secureRandom: SecureRandom = SecureRandom()
+): Boolean = runCatching {
+    val probe = ByteArray(32).also { secureRandom.nextBytes(it) }
+    val wrapped = wrapFileMasterKey(probe, publicKeyX509, secureRandom)
+    unwrapFileMasterKey(wrapped, privateKey).contentEquals(probe)
+}.getOrDefault(false)
