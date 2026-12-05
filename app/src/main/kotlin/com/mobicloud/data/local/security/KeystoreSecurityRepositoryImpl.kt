@@ -8,6 +8,7 @@ import android.security.keystore.StrongBoxUnavailableException
 import android.util.Base64
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKeys
+import com.mobicloud.core.security.NodeIds
 import com.mobicloud.domain.models.EncryptionIdentity
 import com.mobicloud.domain.models.NodeIdentity
 import com.mobicloud.domain.repository.SecurityRepository
@@ -20,7 +21,6 @@ import java.security.KeyFactory
 import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.KeyStoreException
-import java.security.MessageDigest
 import java.security.PrivateKey
 import java.security.ProviderException
 import java.security.spec.PKCS8EncodedKeySpec
@@ -133,11 +133,7 @@ class KeystoreSecurityRepositoryImpl @Inject constructor(
     }
 
     /** Derives a stable 16-char hex ID from the SHA-256 hash of the public key bytes. */
-    private fun sha256Id(keyBytes: ByteArray): String =
-        MessageDigest.getInstance("SHA-256")
-            .digest(keyBytes)
-            .joinToString("") { "%02x".format(it) }
-            .take(16)
+    private fun sha256Id(keyBytes: ByteArray): String = NodeIds.fromPublicKey(keyBytes)
 
     override suspend fun verifySignature(
         data: ByteArray,

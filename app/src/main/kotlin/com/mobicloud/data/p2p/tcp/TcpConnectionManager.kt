@@ -13,10 +13,9 @@ import com.mobicloud.domain.models.DepartureNoticeMessage
 import com.mobicloud.domain.models.DhtLookupRequestMessage
 import com.mobicloud.domain.models.DhtLookupResponseMessage
 import com.mobicloud.domain.models.MigrationPlanMessage
-import com.mobicloud.domain.models.PLAN_TIMESTAMP_WINDOW_MS
+import com.mobicloud.domain.usecase.m08_m09_erasure_coding.RevokeRequestCheck
 import com.mobicloud.domain.models.ReplicationPlanMessage
 import com.mobicloud.domain.models.RevokeBlockMessage
-import kotlin.math.abs
 import com.mobicloud.domain.usecase.m06_m07_repair_migration.DepartureNoticeHandler
 import com.mobicloud.domain.usecase.m06_m07_repair_migration.MigrationPlanHandler
 import com.mobicloud.domain.usecase.m06_m07_repair_migration.ReplicationPlanHandler
@@ -601,33 +600,19 @@ class TcpConnectionManager @Inject constructor(
             val bytes = ByteArray(len).also { data.readFully(it) }
             val msg = MobiCloudProtoBuf.decodeFromByteArray(RevokeBlockMessage.serializer(), bytes)
 
-            // Anti-replay ±30s
-            if (abs(System.currentTimeMillis() - msg.timestampMs) > PLAN_TIMESTAMP_WINDOW_MS) {
-                Log.w("MobiCloud:TCP", "REVOKE_BLOCK hors fenêtre temporelle — ignoré")
-                return
-            }
-            if (!BLOCK_ID_REGEX.matches(msg.blockId)) {
-                Log.w("MobiCloud:TCP", "REVOKE_BLOCK blockId invalide — ignoré")
-                return
-            }
-
-            // Vérification signature : "revoke:<blockId>|ts=<timestamp>"
-            val payload = "revoke:${msg.blockId}|ts=${msg.timestampMs}".toByteArray()
-            val valid = securityRepository.verifySignature(
-                data = payload,
-                signature = msg.signatureBytes,
-                publicKey = msg.ownerPublicKeyBytes
-            ).getOrDefault(false)
-            if (!valid) {
-                Log.w("MobiCloud:TCP", "REVOKE_BLOCK signature invalide — ignoré")
+            RevokeRequestCheck.check(msg, System.currentTimeMillis()) { payload, sig, key ->
+                securityRepository.verifySignature(data = payload, signature = sig, publicKey = key)
+                    .getOrDefault(false)
+            }?.let {
+                Log.w("MobiCloud:TCP", "REVOKE_BLOCK ${it.reason} — ignoré")
                 return
             }
 
             val provider = hostedBlockProvider ?: return
             // Vérifier que le bloc appartient bien à cet owner avant de supprimer
             val block = provider.getBlock(msg.blockId).getOrNull() ?: return
-            if (block.ownerId != msg.ownerNodeId) {
-                Log.w("MobiCloud:TCP", "REVOKE_BLOCK ownerId mismatch — ignoré")
+            RevokeRequestCheck.checkOwner(msg, block.ownerId)?.let {
+                Log.w("MobiCloud:TCP", "REVOKE_BLOCK ${it.reason} — ignoré")
                 return
             }
 
