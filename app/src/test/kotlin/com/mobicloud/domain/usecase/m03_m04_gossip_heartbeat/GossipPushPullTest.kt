@@ -32,6 +32,9 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import com.mobicloud.domain.usecase.experiments.NoOpProtocolEventRecorder
+import com.mobicloud.domain.usecase.experiments.ProtocolEventRecorder
+import com.mobicloud.domain.usecase.experiments.ProtocolEventType
 import org.junit.Test
 
 /**
@@ -94,7 +97,17 @@ class GossipPushPullTest {
         isActive = true
     )
 
-    private fun node(id: String, otherId: String): Node {
+    /** Enregistreur en mémoire des lignes d'events.csv. */
+    private class RecordingEvents : ProtocolEventRecorder {
+        data class Row(val type: ProtocolEventType, val value: Double, val detail: String)
+        val rows = java.util.Collections.synchronizedList(mutableListOf<Row>())
+        override fun record(type: ProtocolEventType, value: Double, detail: String) {
+            rows += Row(type, value, detail)
+        }
+        fun of(type: ProtocolEventType) = rows.filter { it.type == type }
+    }
+
+    private fun node(id: String, otherId: String, events: ProtocolEventRecorder = NoOpProtocolEventRecorder): Node {
         val dht = FakeDht()
         val port = WiredPort()
         val peerRepository = mockk<PeerRepository>()
@@ -110,14 +123,18 @@ class GossipPushPullTest {
             mockk<NetworkEventRepository>(relaxed = true),
             security,
             ResolveDhtConflictUseCase(dht, tombstones),
-            CoroutineScope(Dispatchers.Default)
+            CoroutineScope(Dispatchers.Default),
+            events
         )
         return Node(id, dht, port, gossip)
     }
 
-    private fun pair(): Pair<Node, Node> {
-        val a = node("node-A", "node-B")
-        val b = node("node-B", "node-A")
+    private fun pair(
+        eventsA: ProtocolEventRecorder = NoOpProtocolEventRecorder,
+        eventsB: ProtocolEventRecorder = NoOpProtocolEventRecorder
+    ): Pair<Node, Node> {
+        val a = node("node-A", "node-B", eventsA)
+        val b = node("node-B", "node-A", eventsB)
         a.port.remote = b.gossip
         b.port.remote = a.gossip
         return a to b
@@ -277,5 +294,88 @@ class GossipPushPullTest {
     private fun <T> assertNotNullAndGet(value: T?): T {
         assertNotNull(value)
         return value!!
+    }
+
+    // ── Mesures de trafic et de convergence (R2-6) ─────────────────────────────
+
+    private fun fields(detail: String): Map<String, String> =
+        detail.split(';').associate { it.substringBefore('=') to it.substringAfter('=') }
+
+    @Test
+    fun `each new block learned through gossip is recorded once with its origin timestamp`() = runTest {
+        val ea = RecordingEvents()
+        val eb = RecordingEvents()
+        val (a, b) = pair(ea, eb)
+        a.gossip.clockMs = { 1_000L }
+        b.gossip.clockMs = { 1_000L }
+        a.dht.put(entry("a1", "node-A", 400), entry("a2", "node-A", 410))
+        b.dht.put(entry("b1", "node-B", 700))
+
+        a.gossip.runGossipCycle()
+        a.gossip.runGossipCycle()   // second tour : rien de nouveau, aucune ligne de plus
+
+        val learnedByB = eb.of(ProtocolEventType.DHT_ENTRY_LEARNED).map { fields(it.detail) }
+        assertEquals(setOf("a1", "a2"), learnedByB.map { it.getValue("block") }.toSet())
+        assertEquals(2, learnedByB.size)
+        assertEquals("400", learnedByB.first { it["block"] == "a1" }["ts"])
+        assertEquals("node-A", learnedByB.first()["from"])
+        assertEquals(600.0, eb.of(ProtocolEventType.DHT_ENTRY_LEARNED).first { "a1" in it.detail }.value, 0.0)
+
+        val learnedByA = ea.of(ProtocolEventType.DHT_ENTRY_LEARNED).map { fields(it.detail) }
+        assertEquals(listOf("b1"), learnedByA.map { it.getValue("block") })
+        assertEquals("node-B", learnedByA.single()["from"])
+    }
+
+    @Test
+    fun `an update of a known block is not counted as learned`() = runTest {
+        val eb = RecordingEvents()
+        val (a, b) = pair(eventsB = eb)
+        a.dht.put(entry("x", "host-1", 500))
+        b.dht.put(entry("x", "host-2", 100))
+        a.gossip.runGossipCycle()
+        assertEquals(500L, b.dht.state.value.getValue("x").timestamp)
+        assertTrue(eb.of(ProtocolEventType.DHT_ENTRY_LEARNED).isEmpty())
+    }
+
+    @Test
+    fun `traffic window counts bytes and messages on both sides and is flushed once per minute`() = runTest {
+        val ea = RecordingEvents()
+        val eb = RecordingEvents()
+        val (a, b) = pair(ea, eb)
+        var now = 0L
+        a.gossip.clockMs = { now }
+        b.gossip.clockMs = { now }
+        a.dht.put(entry("a1", "node-A", 10))
+        b.dht.put(entry("b1", "node-B", 12))
+
+        a.gossip.runGossipCycle()          // échange réel
+        now = 2_000; a.gossip.runGossipCycle()   // en phase : aucun delta
+        assertTrue("pas de ligne avant une minute", ea.of(ProtocolEventType.GOSSIP_TRAFFIC).isEmpty())
+
+        now = 60_000; a.gossip.runGossipCycle()  // vide la fenêtre écoulée, puis un 3e tour
+        val row = ea.of(ProtocolEventType.GOSSIP_TRAFFIC).single()
+        val f = fields(row.detail)
+        assertEquals("2", f["rounds"])
+        assertEquals("2", f["tx_bloom_n"])
+        assertEquals("1", f["rx_req_n"])
+        assertEquals("1", f["tx_resp_n"])
+        assertEquals("1", f["entries_rx"])     // b1 poussé par B
+        assertEquals("1", f["entries_tx"])     // a1 renvoyé à B
+        assertEquals("1", f["learned"])
+        assertEquals("2", f["dht"])
+        assertEquals("1", f["peers"])
+        val sum = listOf("tx_bloom_b", "rx_bloom_b", "tx_req_b", "rx_req_b", "tx_resp_b", "rx_resp_b")
+            .sumOf { f.getValue(it).toLong() }
+        assertEquals(sum.toDouble(), row.value, 0.0)
+        assertTrue(f.getValue("tx_bloom_b").toLong() > 0)
+
+        // Côté B (récepteur) : le Bloom reçu, une requête émise, la réponse reçue, un tour « en phase ».
+        val wb = b.gossip.metrics.drainIfDue(120_000)!!
+        val fb = fields(wb.detail)
+        assertEquals("3", fb["rx_bloom_n"])
+        assertEquals("1", fb["tx_req_n"])
+        assertEquals("1", fb["rx_resp_n"])
+        assertEquals("2", fb["in_sync"])
+        assertEquals("0", fb["rounds"])
     }
 }

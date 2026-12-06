@@ -1,5 +1,6 @@
 package com.mobicloud.domain.usecase.m03_m04_gossip_heartbeat
 
+import com.mobicloud.core.format.MobiCloudProtoBuf
 import com.mobicloud.di.ApplicationScope
 import com.mobicloud.domain.models.DhtEntry
 import com.mobicloud.domain.models.gossip.BloomDigest
@@ -11,6 +12,11 @@ import com.mobicloud.domain.repository.DhtRepository
 import com.mobicloud.domain.repository.NetworkEventRepository
 import com.mobicloud.domain.repository.PeerRepository
 import com.mobicloud.domain.repository.SecurityRepository
+import com.mobicloud.domain.usecase.experiments.NoOpProtocolEventRecorder
+import com.mobicloud.domain.usecase.experiments.ProtocolEventRecorder
+import com.mobicloud.domain.usecase.experiments.ProtocolEventType
+import com.mobicloud.domain.usecase.m03_m04_gossip_heartbeat.GossipMetrics.Direction
+import com.mobicloud.domain.usecase.m03_m04_gossip_heartbeat.GossipMetrics.Kind
 import com.mobicloud.domain.usecase.m05_dht_catalog.ResolveDhtConflictUseCase
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -51,7 +57,8 @@ class GossipSyncUseCase @Inject constructor(
     private val networkEventRepository: NetworkEventRepository,
     private val securityRepository: SecurityRepository,
     private val resolveDhtConflictUseCase: ResolveDhtConflictUseCase,
-    @ApplicationScope private val scope: CoroutineScope
+    @ApplicationScope private val scope: CoroutineScope,
+    private val eventRecorder: ProtocolEventRecorder = NoOpProtocolEventRecorder
 ) : GossipIncomingHandler {
 
     companion object {
@@ -92,6 +99,28 @@ class GossipSyncUseCase @Inject constructor(
             field = value
         }
 
+    /** Trafic et convergence (R2-6), vidés une fois par minute dans events.csv. */
+    internal val metrics = GossipMetrics()
+    internal var clockMs: () -> Long = System::currentTimeMillis
+
+    // Taille du message sérialisé ; 0 si la sérialisation échoue (la mesure ne casse jamais le tour).
+    private fun bloomBytes(m: BloomFilterGossip) =
+        runCatching { MobiCloudProtoBuf.encodeToByteArray(BloomFilterGossip.serializer(), m).size }.getOrDefault(0)
+    private fun reqBytes(m: DeltaSyncRequest) =
+        runCatching { MobiCloudProtoBuf.encodeToByteArray(DeltaSyncRequest.serializer(), m).size }.getOrDefault(0)
+    private fun respBytes(m: DeltaSyncResponse) =
+        runCatching { MobiCloudProtoBuf.encodeToByteArray(DeltaSyncResponse.serializer(), m).size }.getOrDefault(0)
+
+    /** Écrit la fenêtre de trafic écoulée, s'il y en a une. */
+    private fun flushMetrics(dhtSize: Int, activePeers: Int) {
+        val w = metrics.drainIfDue(clockMs()) ?: return
+        eventRecorder.record(
+            ProtocolEventType.GOSSIP_TRAFFIC,
+            w.totalBytes.toDouble(),
+            "${w.detail};dht=$dhtSize;peers=$activePeers;fanout=$fanOut"
+        )
+    }
+
     suspend fun runGossipCycle(): Result<Unit> = withContext(Dispatchers.Default) {
         try {
             val allPeers = peerRepository.peers.value
@@ -102,6 +131,8 @@ class GossipSyncUseCase @Inject constructor(
             if (activePeers.isEmpty()) return@withContext Result.success(Unit)
 
             val localEntries = dhtRepository.observeAllEntries().first()
+            flushMetrics(localEntries.size, activePeers.size)
+            metrics.round(clockMs())
             val localBloom = buildBloom(localEntries, nextSalt())
 
             // F9: résolution de l'identité locale via SecurityRepository (pas depuis les pairs distants)
@@ -128,6 +159,7 @@ class GossipSyncUseCase @Inject constructor(
                 gossipOutboundPort.sendBloomGossip(nodeId, gossipMsg)
                     .onSuccess {
                         android.util.Log.i("MobiCloud:Gossip", "[DIAG] sendBloomGossip OK → ${nodeId.take(8)}")
+                        metrics.message(Kind.BLOOM, Direction.TX, bloomBytes(gossipMsg), nowMs = clockMs())
                     }
                     .onFailure { e ->
                         android.util.Log.w("MobiCloud:Gossip", "[DIAG] sendBloomGossip FAIL → ${nodeId.take(8)} : ${e.message}")
@@ -177,6 +209,7 @@ class GossipSyncUseCase @Inject constructor(
     }
 
     private suspend fun handleIncomingBloomV1(msg: BloomFilterGossip) {
+        metrics.message(Kind.BLOOM, Direction.RX, bloomBytes(msg), nowMs = clockMs())
         val remoteBloom = BloomFilter.fromByteArray(
             msg.bloomFilterBytes, msg.bloomFilterSize, msg.numHashFunctions, msg.salt
         )
@@ -193,6 +226,7 @@ class GossipSyncUseCase @Inject constructor(
         // sel) ou au prochain round d'anti-entropy, qui n'utilise jamais ce raccourci.
         if (!antiEntropy && toPush.isEmpty() && sameBloom(localEntries, msg)) {
             android.util.Log.i("MobiCloud:Gossip", "[DIAG] en phase avec ${msg.senderNodeId.take(8)} — aucun échange")
+            metrics.inSync(clockMs())
             return
         }
 
@@ -226,8 +260,14 @@ class GossipSyncUseCase @Inject constructor(
             "[GOSSIP] Push-pull → ${msg.senderNodeId.take(8)} : ${toPush.size} entrées poussées" +
                 if (antiEntropy) " (anti-entropy)" else ""
         )
+        if (antiEntropy) metrics.antiEntropy(clockMs())
+        val reqSize = reqBytes(req)
         gossipOutboundPort.sendDeltaSyncRequest(msg.senderNodeId, req)
-            .onSuccess { response -> handleDeltaResponse(response) }
+            .onSuccess { response ->
+                metrics.message(Kind.DELTA_REQ, Direction.TX, reqSize, req.pushedEntries.size, clockMs())
+                metrics.message(Kind.DELTA_RESP, Direction.RX, respBytes(response), response.entries.size, clockMs())
+                handleDeltaResponse(response)
+            }
             .onFailure {
                 networkEventRepository.pushEvent("[GOSSIP] DeltaSync échoué vers ${msg.senderNodeId.take(8)}")
             }
@@ -277,16 +317,21 @@ class GossipSyncUseCase @Inject constructor(
                     )
                 }
 
+                if (req.isV1) {
+                    metrics.message(Kind.DELTA_REQ, Direction.RX, reqBytes(req), req.pushedEntries.size, clockMs())
+                }
                 val dtos = if (req.isV1) answerV1(req) else answerLegacy(req)
 
                 // F9: identité locale via SecurityRepository
-                Result.success(
-                    DeltaSyncResponse(
-                        responderNodeId = localNodeId(),
-                        entries = dtos,
-                        timestamp = System.currentTimeMillis()
-                    )
+                val response = DeltaSyncResponse(
+                    responderNodeId = localNodeId(),
+                    entries = dtos,
+                    timestamp = System.currentTimeMillis()
                 )
+                if (req.isV1) {
+                    metrics.message(Kind.DELTA_RESP, Direction.TX, respBytes(response), dtos.size, clockMs())
+                }
+                Result.success(response)
             } catch (e: Exception) {
                 Result.failure(e)
             }
@@ -297,7 +342,7 @@ class GossipSyncUseCase @Inject constructor(
         if (req.pushedEntries.size > MAX_PUSHED_ENTRIES) {
             throw IllegalArgumentException("too many pushed entries: ${req.pushedEntries.size}")
         }
-        mergeEntries(req.pushedEntries)
+        mergeEntries(req.pushedEntries, from = req.requesterNodeId)
 
         // Instantané pris après fusion : évite de renvoyer une version que l'on vient de remplacer.
         val localEntries = dhtRepository.observeAllEntries().first()
@@ -336,7 +381,7 @@ class GossipSyncUseCase @Inject constructor(
                     )
                 }
 
-                mergeEntries(response.entries)
+                mergeEntries(response.entries, from = response.responderNodeId)
                 networkEventRepository.pushEvent(
                     "[GOSSIP] Convergence : ${response.entries.size} entrées reçues de ${response.responderNodeId.take(8)}"
                 )
@@ -346,13 +391,40 @@ class GossipSyncUseCase @Inject constructor(
             }
         }
 
+    private suspend fun recordIfLearned(dto: DhtEntryDto, knownBlocks: MutableSet<String>, from: String) {
+        runCatching {
+            if (dto.blockId in knownBlocks) return
+            if (dhtRepository.findByBlockId(dto.blockId).getOrNull() == null) return  // tombstone, etc.
+            knownBlocks += dto.blockId
+            val now = clockMs()
+            metrics.learned(now)
+            eventRecorder.record(
+                ProtocolEventType.DHT_ENTRY_LEARNED,
+                (now - dto.timestamp).toDouble(),
+                "block=${dto.blockId};ts=${dto.timestamp};node=${dto.nodeId.take(8)};from=${from.take(8)}"
+            )
+        }
+    }
+
     internal fun selectRandomNeighbors(peers: List<com.mobicloud.domain.models.Peer>, count: Int = fanOut): List<com.mobicloud.domain.models.Peer> {
         return peers.shuffled().take(count)
     }
 
-    private suspend fun mergeEntries(dtos: List<DhtEntryDto>) {
+    /**
+     * Fusion CRDT. Chaque entrée dont le bloc était inconnu et qui est désormais présente donne
+     * une ligne DHT_ENTRY_LEARNED (convergence, R2-6) : value = délai depuis sa création chez
+     * l'émetteur d'origine, horloges non corrigées (analyze-gossip.py les corrige).
+     */
+    private suspend fun mergeEntries(dtos: List<DhtEntryDto>, from: String = "") {
+        if (dtos.isEmpty()) return
+        // Mesure seulement : une erreur ici ne doit jamais empêcher la fusion.
+        val knownBlocks: MutableSet<String>? = runCatching {
+            dhtRepository.observeAllEntries().first().mapTo(HashSet()) { it.blockId }
+        }.getOrNull()
         for (dto in dtos) {
-            resolveDhtConflictUseCase.resolve(dto.toEntry())
+            val resolved = resolveDhtConflictUseCase.resolve(dto.toEntry())
+            if (resolved.isSuccess && knownBlocks != null) recordIfLearned(dto, knownBlocks, from)
+            resolved
                 .onFailure { networkEventRepository.pushEvent("[CRDT] Résolution échouée pour ${dto.blockId.take(8)} : ${it.message}") }
         }
     }
