@@ -157,10 +157,10 @@ class FakeSecurityRepository : SecurityRepository {
         Result.failure(UnsupportedOperationException("not needed in this fake"))
 
     // M00 identity recovery — non utilisés ici mais requis par le contrat.
-    override suspend fun exportRecoveryCode(): Result<String> =
+    override suspend fun exportEncryptionKeys(): Result<com.mobicloud.domain.models.EncryptionKeyMaterial> =
         Result.failure(UnsupportedOperationException("not needed in this fake"))
 
-    override suspend fun importFromRecoveryCode(code: String): Result<NodeIdentity> =
+    override suspend fun importEncryptionKeys(material: com.mobicloud.domain.models.EncryptionKeyMaterial): Result<Unit> =
         Result.failure(UnsupportedOperationException("not needed in this fake"))
 }
 

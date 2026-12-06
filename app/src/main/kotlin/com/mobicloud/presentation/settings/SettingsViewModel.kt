@@ -103,11 +103,21 @@ class SettingsViewModel @Inject constructor(
     private val _exportError = MutableStateFlow<String?>(null)
     val exportError: StateFlow<String?> = _exportError.asStateFlow()
 
-    fun exportIdentity() {
+    private val _isExporting = MutableStateFlow(false)
+    val isExporting: StateFlow<Boolean> = _isExporting.asStateFlow()
+
+    /** Scelle le code de récupération avec [passphrase] (effacée après usage). */
+    fun exportIdentity(passphrase: CharArray) {
         viewModelScope.launch {
-            exportIdentityUseCase()
-                .onSuccess { _recoveryCode.value = it }
-                .onFailure { _exportError.value = it.message }
+            _isExporting.value = true
+            try {
+                exportIdentityUseCase(passphrase)
+                    .onSuccess { _recoveryCode.value = it }
+                    .onFailure { _exportError.value = it.message }
+            } finally {
+                passphrase.fill('\u0000')
+                _isExporting.value = false
+            }
         }
     }
 

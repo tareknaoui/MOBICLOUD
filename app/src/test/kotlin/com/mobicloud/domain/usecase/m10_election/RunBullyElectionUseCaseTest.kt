@@ -172,11 +172,21 @@ class RunBullyElectionUseCaseTest {
         // Avancer au-delà de la fenêtre de monitoring (6s)
         advanceTimeBy(RunBullyElectionUseCase.MONITORING_WINDOW_MS + 1L)
 
-        // Émettre un ALIVE de score supérieur dans la fenêtre des 3s
+        // Émettre un ALIVE de score supérieur dans la fenêtre des 8s
         incomingMessagesFlow.emit(
             ElectionPayload(
                 senderNodeId = "strongerNode",
                 type = ElectionMessageType.ALIVE,
+                reliabilityScore = 2.0f,
+                signatureBytes = ByteArray(0)
+            )
+        )
+        // Puis son COORDINATOR, dans le délai T'
+        advanceTimeBy(RunBullyElectionUseCase.COORDINATOR_TIMEOUT_MS - 1_000L)
+        incomingMessagesFlow.emit(
+            ElectionPayload(
+                senderNodeId = "strongerNode",
+                type = ElectionMessageType.COORDINATOR,
                 reliabilityScore = 2.0f,
                 signatureBytes = ByteArray(0)
             )
@@ -364,5 +374,101 @@ class RunBullyElectionUseCaseTest {
         coVerify(exactly = 1) {
             networkClient.broadcastElectionMessage(match { it.type == ElectionMessageType.ELECTION })
         }
+    }
+
+    // ── T' : délai d'attente du COORDINATOR après un ALIVE (Bully standard) ───────
+
+    private fun alive(from: String = "strongerNode") = ElectionPayload(
+        senderNodeId = from,
+        type = ElectionMessageType.ALIVE,
+        reliabilityScore = 2.0f,
+        signatureBytes = ByteArray(0)
+    )
+
+    @Test
+    fun `T prime - ALIVE then no COORDINATOR, election restarts and is won`() = runTest {
+        val testDispatcher = UnconfinedTestDispatcher(testScheduler)
+        every { peerRepository.peers } returns noSuperPairFlow()
+        val incoming = incomingFlow()
+        every { networkClient.incomingMessages } returns incoming
+        coEvery { networkClient.broadcastElectionMessage(any()) } returns Result.success(Unit)
+        coEvery { peerRepository.registerOrUpdatePeer(any(), any(), any(), any(), any(), any()) } returns Result.success(Unit)
+
+        var finalResult: Result<*>? = null
+        val job = launch(testDispatcher) { finalResult = buildUseCase(testDispatcher)().first() }
+
+        advanceTimeBy(RunBullyElectionUseCase.MONITORING_WINDOW_MS + 1L)
+        incoming.emit(alive())                                    // le nœud plus fort répond...
+        advanceTimeBy(RunBullyElectionUseCase.COORDINATOR_TIMEOUT_MS + 1L)  // ...puis disparaît
+        coVerify(exactly = 2) {
+            networkClient.broadcastElectionMessage(match { it.type == ElectionMessageType.ELECTION })
+        }
+        coVerify(exactly = 0) {
+            networkClient.broadcastElectionMessage(match { it.type == ElectionMessageType.COORDINATOR })
+        }
+        advanceTimeBy(RunBullyElectionUseCase.ALIVE_TIMEOUT_MS + 1L)  // second tour sans réponse
+        job.join()
+
+        assertTrue(finalResult?.isSuccess == true)
+        coVerify(exactly = 1) {
+            networkClient.broadcastElectionMessage(match { it.type == ElectionMessageType.COORDINATOR })
+        }
+    }
+
+    @Test
+    fun `T prime - ALIVE every round but never COORDINATOR, abandoned after max rounds`() = runTest {
+        val testDispatcher = UnconfinedTestDispatcher(testScheduler)
+        every { peerRepository.peers } returns noSuperPairFlow()
+        val incoming = incomingFlow()
+        every { networkClient.incomingMessages } returns incoming
+        coEvery { networkClient.broadcastElectionMessage(any()) } returns Result.success(Unit)
+
+        var finalResult: Result<*>? = null
+        val job = launch(testDispatcher) { finalResult = buildUseCase(testDispatcher)().first() }
+
+        advanceTimeBy(RunBullyElectionUseCase.MONITORING_WINDOW_MS + 1L)
+        repeat(RunBullyElectionUseCase.MAX_ELECTION_ROUNDS) {
+            incoming.emit(alive())
+            advanceTimeBy(RunBullyElectionUseCase.COORDINATOR_TIMEOUT_MS + 1L)
+        }
+        job.join()
+
+        assertTrue(finalResult?.isFailure == true)
+        assertTrue(finalResult?.exceptionOrNull()?.message?.contains("no COORDINATOR") == true)
+        coVerify(exactly = RunBullyElectionUseCase.MAX_ELECTION_ROUNDS) {
+            networkClient.broadcastElectionMessage(match { it.type == ElectionMessageType.ELECTION })
+        }
+        coVerify(exactly = 0) {
+            networkClient.broadcastElectionMessage(match { it.type == ElectionMessageType.COORDINATOR })
+        }
+    }
+
+    @Test
+    fun `T prime - a lower scoring ALIVE is ignored, no COORDINATOR wait`() = runTest {
+        val testDispatcher = UnconfinedTestDispatcher(testScheduler)
+        every { peerRepository.peers } returns noSuperPairFlow()
+        val incoming = incomingFlow()
+        every { networkClient.incomingMessages } returns incoming
+        coEvery { networkClient.broadcastElectionMessage(any()) } returns Result.success(Unit)
+        coEvery { peerRepository.registerOrUpdatePeer(any(), any(), any(), any(), any(), any()) } returns Result.success(Unit)
+
+        var finalResult: Result<*>? = null
+        val job = launch(testDispatcher) { finalResult = buildUseCase(testDispatcher)().first() }
+
+        advanceTimeBy(RunBullyElectionUseCase.MONITORING_WINDOW_MS + 1L)
+        incoming.emit(alive().copy(reliabilityScore = 0.1f))
+        advanceTimeBy(RunBullyElectionUseCase.ALIVE_TIMEOUT_MS + 1L)
+        job.join()
+
+        assertTrue(finalResult?.isSuccess == true)
+    }
+
+    @Test
+    fun `T prime covers the higher node's own election time`() {
+        // Le nœud plus fort attend sa fenêtre de surveillance puis l'ALIVE_TIMEOUT avant de diffuser.
+        assertTrue(
+            RunBullyElectionUseCase.COORDINATOR_TIMEOUT_MS >
+                RunBullyElectionUseCase.MONITORING_WINDOW_MS + RunBullyElectionUseCase.ALIVE_TIMEOUT_MS
+        )
     }
 }

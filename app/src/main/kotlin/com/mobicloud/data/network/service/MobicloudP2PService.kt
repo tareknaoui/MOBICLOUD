@@ -38,6 +38,7 @@ import com.mobicloud.domain.repository.LocalDiscoveryRepository
 import com.mobicloud.data.local.dao.MemberDao
 import com.mobicloud.data.p2p.join.JoinNetworkClientImpl
 import com.mobicloud.data.p2p.websocket.RelayWebSocketClient
+import com.mobicloud.domain.usecase.m08_m09_erasure_coding.RevokeRequestCheck
 import com.mobicloud.domain.models.m11_join.Heartbeat
 import com.mobicloud.domain.models.m11_join.JoinSubType
 import com.mobicloud.domain.models.m11_join.Leave
@@ -64,7 +65,6 @@ import com.mobicloud.domain.usecase.m11_join.ProcessLeaveUseCase
 import com.mobicloud.domain.usecase.m11_join.ProcessMemberUpdateUseCase
 import com.mobicloud.domain.usecase.m11_join.SendLeaveUseCase
 import dagger.hilt.android.AndroidEntryPoint
-import kotlin.math.abs
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.decodeFromByteArray
 import kotlinx.serialization.protobuf.ProtoBuf
@@ -280,26 +280,15 @@ class MobicloudP2PService : Service() {
 
             // Story 13.2 — révocation distante : vérification signature + ownerId + deleteBlock
             gossipRelayChannel.revokeHandler = handler@{ msg ->
-                val timestampMs = msg.timestampMs
-                if (abs(System.currentTimeMillis() - timestampMs) > 30_000L) {
-                    Log.w(LOGTAG, "[REVOKE] hors fenêtre temporelle — ignoré")
-                    return@handler
-                }
-                val blockIdRegex = Regex("^[0-9a-f]{64}$")
-                if (!blockIdRegex.matches(msg.blockId)) {
-                    Log.w(LOGTAG, "[REVOKE] blockId invalide — ignoré")
-                    return@handler
-                }
-                val payload = "revoke:${msg.blockId}|ts=$timestampMs".toByteArray()
-                val valid = securityRepository.verifySignature(payload, msg.signatureBytes, msg.ownerPublicKeyBytes)
-                    .getOrDefault(false)
-                if (!valid) {
-                    Log.w(LOGTAG, "[REVOKE] signature invalide — ignoré")
+                RevokeRequestCheck.check(msg, System.currentTimeMillis()) { data, sig, key ->
+                    securityRepository.verifySignature(data, sig, key).getOrDefault(false)
+                }?.let {
+                    Log.w(LOGTAG, "[REVOKE] ${it.reason} — ignoré")
                     return@handler
                 }
                 val block = hostedBlockRepository.getBlock(msg.blockId).getOrNull() ?: return@handler
-                if (block.ownerId != msg.ownerNodeId) {
-                    Log.w(LOGTAG, "[REVOKE] ownerId mismatch — ignoré")
+                RevokeRequestCheck.checkOwner(msg, block.ownerId)?.let {
+                    Log.w(LOGTAG, "[REVOKE] ${it.reason} — ignoré")
                     return@handler
                 }
                 hostedBlockRepository.deleteBlock(msg.blockId)

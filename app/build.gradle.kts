@@ -61,6 +61,12 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "SUPABASE_URL", "\"${localProperties.getProperty("SUPABASE_URL", "")}\"")
         buildConfigField("String", "SUPABASE_ANON_KEY", "\"${localProperties.getProperty("SUPABASE_ANON_KEY", "")}\"")
+        // Fan-out φ du gossip (nombre de voisins par cycle) : -PgossipFanOut=N ou GOSSIP_FAN_OUT
+        // dans local.properties ; 2 par défaut (choix énergétique, cf. évaluation).
+        val gossipFanOut = ((project.findProperty("gossipFanOut") as String?)
+            ?: localProperties.getProperty("GOSSIP_FAN_OUT", "2")).trim().toInt()
+        require(gossipFanOut in 1..16) { "gossipFanOut doit être dans 1..16, reçu $gossipFanOut" }
+        buildConfigField("int", "GOSSIP_FAN_OUT", gossipFanOut.toString())
 
 
         externalNativeBuild {

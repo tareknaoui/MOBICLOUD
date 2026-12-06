@@ -32,6 +32,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import com.mobicloud.core.security.RecoveryCodeCipher
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -57,6 +59,9 @@ fun RestoreIdentityScreen(
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     var code by remember { mutableStateOf("") }
+    var passphrase by remember { mutableStateOf("") }
+    // Les codes scellés (préfixe MC2.) exigent la phrase de passe choisie à l'export.
+    val needsPassphrase = code.trim().startsWith(RecoveryCodeCipher.PREFIX)
 
     LaunchedEffect(state) {
         if (state is RestoreState.Success) {
@@ -130,16 +135,36 @@ fun RestoreIdentityScreen(
                 maxLines = 5
             )
 
+            if (needsPassphrase) {
+                Spacer(Modifier.height(12.dp))
+                OutlinedTextField(
+                    value = passphrase,
+                    onValueChange = {
+                        passphrase = it
+                        if (state is RestoreState.Error) viewModel.reset()
+                    },
+                    label = { Text("Passphrase") },
+                    placeholder = { Text("The passphrase chosen when exporting") },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password)
+                )
+            }
+
             Spacer(Modifier.height(24.dp))
 
             Button(
-                onClick = { viewModel.restore(code) },
+                onClick = {
+                    viewModel.restore(code, if (needsPassphrase) passphrase.toCharArray() else null)
+                },
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(52.dp),
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = IosBlue),
-                enabled = state !is RestoreState.Loading
+                enabled = state !is RestoreState.Loading && (!needsPassphrase || passphrase.isNotEmpty())
             ) {
                 if (state is RestoreState.Loading) {
                     CircularProgressIndicator(

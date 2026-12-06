@@ -44,7 +44,7 @@ class RevokeFileBlocksUseCase @Inject constructor(
             }
 
             val timestampMs = System.currentTimeMillis()
-            val payload = "revoke:$blockId|ts=$timestampMs".toByteArray()
+            val payload = RevokeRequestCheck.signedPayload(blockId, timestampMs)
             val sig = securityRepository.signData(payload).getOrNull() ?: run {
                 Log.w("MobiCloud:Revoke", "Signature échouée pour bloc ${blockId.take(16)} — ignoré")
                 continue

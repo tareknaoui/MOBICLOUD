@@ -1,5 +1,8 @@
 package com.mobicloud.data.repository
 
+import com.mobicloud.domain.usecase.experiments.NoOpProtocolEventRecorder
+import com.mobicloud.domain.usecase.experiments.ProtocolEventRecorder
+import com.mobicloud.domain.usecase.experiments.ProtocolEventType
 import com.mobicloud.data.local.dao.DhtDao
 import com.mobicloud.data.local.entity.DhtEntryEntity
 import com.mobicloud.data.local.entity.toDomain
@@ -24,7 +27,8 @@ import java.net.Socket
 import javax.inject.Inject
 
 class DhtRepositoryImpl @Inject constructor(
-    private val dhtDao: DhtDao
+    private val dhtDao: DhtDao,
+    private val eventRecorder: ProtocolEventRecorder = NoOpProtocolEventRecorder
 ) : DhtRepository {
 
     override suspend fun insertEntry(blockId: String, nodeId: String, ipAddress: String, port: Int): Result<Unit> =
@@ -38,6 +42,11 @@ class DhtRepositoryImpl @Inject constructor(
                 timestamp = timestamp
             )
             dhtDao.insert(entry)
+            // Origine d'une entrée : point de départ de la mesure de convergence du gossip (R2-6).
+            eventRecorder.record(
+                ProtocolEventType.DHT_ENTRY_CREATED, 0.0,
+                "block=$blockId;ts=$timestamp;node=${nodeId.take(8)}"
+            )
         }
 
     override suspend fun insertEntryWithTimestamp(

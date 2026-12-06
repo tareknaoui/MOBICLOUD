@@ -108,7 +108,7 @@ class AssembleDownloadedFileUseCase @Inject constructor(
         }
 
         val fileMasterKey: ByteArray = try {
-            unwrapFileMasterKey(wrapped, encIdentity.privateKey)
+            unwrapFileMasterKey(wrapped, encIdentity.privateKey, fileHash)
         } catch (e: GeneralSecurityException) {
             emit(AssembleProgress.Finalized(
                 AssembleResult.Failure(DownloadException.MasterKeyUnwrap(e))

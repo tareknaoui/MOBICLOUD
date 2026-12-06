@@ -50,6 +50,21 @@ class RunBullyElectionUseCase @Inject constructor(
         // Réduit 45s→20s : le relay Render warm répond en < 5s, cold-start ≤ 40s.
         // Si aucun pair trouvé en 20s → solo bootstrap légitime (nœud vraiment isolé).
         const val SOLO_BOOTSTRAP_TIMEOUT_MS = 20_000L
+
+        /** Attente d'un ALIVE ou d'un COORDINATOR après ELECTION (2 sauts de relais, cf. plus bas). */
+        const val ALIVE_TIMEOUT_MS = 8_000L
+
+        /**
+         * T' du Bully : après un ALIVE, délai d'attente du COORDINATOR du nœud plus prioritaire.
+         * Ce nœud ne lance sa propre élection qu'après sa fenêtre de surveillance
+         * ([MONITORING_WINDOW_MS]), attend lui-même [ALIVE_TIMEOUT_MS], puis diffuse COORDINATOR
+         * (un saut de relais, ≤ 5 s) : 6 + 8 + 5 ≈ 19 s, arrondi à 20 s.
+         * Sans COORDINATOR dans ce délai (nœud parti entre-temps), l'élection est relancée.
+         */
+        const val COORDINATOR_TIMEOUT_MS = 20_000L
+
+        /** Nombre maximal de tours ELECTION dans une même invocation (relances après T' compris). */
+        const val MAX_ELECTION_ROUNDS = 3
     }
 
     operator fun invoke(): Flow<Result<SuperPairElection>> = flow {
@@ -115,74 +130,107 @@ class RunBullyElectionUseCase @Inject constructor(
         // ensuite le COORDINATOR légitime du Super-Pair en place.
         val candidateTerm = electionStateManager.nextCandidateTerm(localClusterId)
 
-        val electionPayload = createPayload(localIdentity, localScore, ElectionMessageType.ELECTION, term = candidateTerm)
-            .getOrElse { error ->
-                emit(Result.failure(error))
-                return@flow
-            }
-        networkClient.broadcastElectionMessage(electionPayload).getOrElse { error ->
-            emit(Result.failure(Exception("Failed to broadcast ELECTION message", error)))
-            return@flow
-        }
-
-        // 8s (au lieu de 3s) : l'élection cède à un nœud de meilleur score via un ALIVE qui exige
-        // 2 sauts de relais (ELECTION aller + ALIVE retour). À 3s il fallait latence_relais < 1.5s ;
-        // le relay Render dépasse souvent ça → le nœud de plus bas score timeout et s'auto-promeut
-        // → vainqueur dépendant du timing, pas du score. 8s absorbe 2 sauts d'un relay warm (~2-3s).
-        val timeoutMillis = 8_000L
-        val higherAliveReceived = withTimeoutOrNull(timeoutMillis) {
-            networkClient.incomingMessages.firstOrNull { msg ->
-                when (msg.type) {
-                    // Standard Bully : céder à un nœud de priorité supérieure.
-                    ElectionMessageType.ALIVE -> isHigherPriority(
-                        otherScore = msg.reliabilityScore,
-                        otherId = msg.senderNodeId,
-                        localScore = localScore,
-                        localId = localIdentity.nodeId
-                    )
-                    // SP existant répond COORDINATOR à notre ELECTION (ProcessIncomingElectionEventUseCase
-                    // l.80-87) : il s'affirme déjà leader → on cède sans attendre la fin du timeout.
-                    // Sans ça : 7a0cd8ff ignore le COORDINATOR de a487f978, attend 3s, se déclare vainqueur
-                    // → split-brain oscillant toutes les ~7s.
-                    // Fencing : un COORDINATOR périmé (term < plus haut term connu du cluster)
-                    // vient d'un Super-Pair remplacé → on ne lui cède pas.
-                    ElectionMessageType.COORDINATOR -> msg.senderNodeId != localIdentity.nodeId &&
-                        !electionStateManager.isStale(msg.clusterId, msg.term)
-                    else -> false
-                }
-            }
-        }
-
-        if (higherAliveReceived != null) {
-            emit(Result.failure(Exception("Election lost to a higher scoring node: ${higherAliveReceived.senderNodeId}")))
-        } else {
-            // Mandat enregistré AVANT la diffusion : un COORDINATOR concurrent reçu juste après
-            // doit être comparé à notre term (voir ProcessIncomingElectionEventUseCase).
-            electionStateManager.beginMandate(localClusterId, candidateTerm)
-            val coordinatorPayload = createPayload(
-                localIdentity, localScore, ElectionMessageType.COORDINATOR, localClusterId, candidateTerm
-            )
+        var round = 0
+        while (true) {
+            round++
+            val electionPayload = createPayload(localIdentity, localScore, ElectionMessageType.ELECTION, term = candidateTerm)
                 .getOrElse { error ->
-                    electionStateManager.endMandate()
                     emit(Result.failure(error))
                     return@flow
                 }
-
-            networkClient.broadcastElectionMessage(coordinatorPayload).getOrElse { error ->
-                electionStateManager.endMandate()
-                emit(Result.failure(Exception("Failed to broadcast COORDINATOR message", error)))
+            networkClient.broadcastElectionMessage(electionPayload).getOrElse { error ->
+                emit(Result.failure(Exception("Failed to broadcast ELECTION message", error)))
                 return@flow
             }
 
-            peerRepository.registerOrUpdatePeer(
-                identity = localIdentity,
-                timestampMs = System.currentTimeMillis(),
-                isSuperPair = true
-            )
+            // 8s (au lieu de 3s) : l'élection cède à un nœud de meilleur score via un ALIVE qui exige
+            // 2 sauts de relais (ELECTION aller + ALIVE retour). À 3s il fallait latence_relais < 1.5s ;
+            // le relay Render dépasse souvent ça → le nœud de plus bas score timeout et s'auto-promeut
+            // → vainqueur dépendant du timing, pas du score. 8s absorbe 2 sauts d'un relay warm (~2-3s).
+            val higherAliveReceived = withTimeoutOrNull(ALIVE_TIMEOUT_MS) {
+                networkClient.incomingMessages.firstOrNull { msg ->
+                    when (msg.type) {
+                        // Standard Bully : céder à un nœud de priorité supérieure.
+                        ElectionMessageType.ALIVE -> isHigherPriority(
+                            otherScore = msg.reliabilityScore,
+                            otherId = msg.senderNodeId,
+                            localScore = localScore,
+                            localId = localIdentity.nodeId
+                        )
+                        // SP existant répond COORDINATOR à notre ELECTION (ProcessIncomingElectionEventUseCase
+                        // l.80-87) : il s'affirme déjà leader → on cède sans attendre la fin du timeout.
+                        // Sans ça : 7a0cd8ff ignore le COORDINATOR de a487f978, attend 3s, se déclare vainqueur
+                        // → split-brain oscillant toutes les ~7s.
+                        // Fencing : un COORDINATOR périmé (term < plus haut term connu du cluster)
+                        // vient d'un Super-Pair remplacé → on ne lui cède pas.
+                        ElectionMessageType.COORDINATOR -> msg.senderNodeId != localIdentity.nodeId &&
+                            !electionStateManager.isStale(msg.clusterId, msg.term)
+                        else -> false
+                    }
+                }
+            }
 
-            markSelfAsSuperPairUseCase.invoke(localClusterId)
+            if (higherAliveReceived != null && higherAliveReceived.type == ElectionMessageType.COORDINATOR) {
+                emit(Result.failure(Exception("Election lost to a higher scoring node: ${higherAliveReceived.senderNodeId}")))
+                return@flow
+            }
+            if (higherAliveReceived != null) {
+                // ALIVE : un nœud plus prioritaire prend la main. Bully : attendre son COORDINATOR
+                // pendant T' ; s'il ne vient pas, ce nœud a disparu et l'élection est relancée.
+                val coordinator = withTimeoutOrNull(COORDINATOR_TIMEOUT_MS) {
+                    networkClient.incomingMessages.firstOrNull { msg ->
+                        msg.type == ElectionMessageType.COORDINATOR &&
+                            msg.senderNodeId != localIdentity.nodeId &&
+                            !electionStateManager.isStale(msg.clusterId, msg.term)
+                    }
+                }
+                if (coordinator != null) {
+                    emit(Result.failure(Exception("Election lost to a higher scoring node: ${coordinator.senderNodeId}")))
+                    return@flow
+                }
+                if (peerRepository.peers.value.any { it.isActive && it.isSuperPair }) {
+                    emit(Result.failure(Exception("Election aborted: a Super-Pair appeared while waiting for COORDINATOR.")))
+                    return@flow
+                }
+                if (round >= MAX_ELECTION_ROUNDS) {
+                    emit(Result.failure(Exception(
+                        "Election abandoned: no COORDINATOR from ${higherAliveReceived.senderNodeId} after $round rounds"
+                    )))
+                    return@flow
+                }
+                continue
+            }
+            // Aucun ALIVE ni COORDINATOR plus prioritaire : victoire.
+            run {
+                // Mandat enregistré AVANT la diffusion : un COORDINATOR concurrent reçu juste après
+                // doit être comparé à notre term (voir ProcessIncomingElectionEventUseCase).
+                electionStateManager.beginMandate(localClusterId, candidateTerm)
+                val coordinatorPayload = createPayload(
+                    localIdentity, localScore, ElectionMessageType.COORDINATOR, localClusterId, candidateTerm
+                )
+                    .getOrElse { error ->
+                        electionStateManager.endMandate()
+                        emit(Result.failure(error))
+                        return@flow
+                    }
 
-            emit(Result.success(SuperPairElection(localIdentity)))
+                networkClient.broadcastElectionMessage(coordinatorPayload).getOrElse { error ->
+                    electionStateManager.endMandate()
+                    emit(Result.failure(Exception("Failed to broadcast COORDINATOR message", error)))
+                    return@flow
+                }
+
+                peerRepository.registerOrUpdatePeer(
+                    identity = localIdentity,
+                    timestampMs = System.currentTimeMillis(),
+                    isSuperPair = true
+                )
+
+                markSelfAsSuperPairUseCase.invoke(localClusterId)
+
+                emit(Result.success(SuperPairElection(localIdentity)))
+            }
+            return@flow
         }
 
     }.flowOn(defaultDispatcher)
