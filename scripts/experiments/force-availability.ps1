@@ -43,4 +43,5 @@ if ($Clear) {
 
 # Confirmation : ligne AVAILABILITY du journal (FORCED, CLEARED, ERROR ou refus hors debug)
 Start-Sleep -Milliseconds 500
-adb -s $Serial logcat -d -s "MobiCloud:EXP" | Select-String "AVAILABILITY" | Select-Object -Last 1
+# Pas de "logcat -s" : le tag contient ':' et logcat le lirait comme un niveau de log.
+adb -s $Serial logcat -d | Select-String "MobiCloud:EXP.*AVAILABILITY" | Select-Object -Last 1

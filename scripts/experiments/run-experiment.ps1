@@ -99,7 +99,8 @@ $deadline = (Get-Date).AddMinutes($TimeoutMin)
 $finished = $false
 while (-not $finished -and (Get-Date) -lt $deadline) {
     Start-Sleep -Seconds 5
-    $lines = @(Invoke-Adb @("logcat", "-d", "-s", "MobiCloud:EXP:*", "-v", "time"))
+    # Pas de "logcat -s" : le tag contient ':' et logcat le lirait comme un niveau de log.
+    $lines = @(Invoke-Adb @("logcat", "-d", "-v", "time"))
     $lines = @($lines | Where-Object { $_ -match "MobiCloud:EXP" })
     for ($i = $printed; $i -lt $lines.Count; $i++) {
         Write-Host $lines[$i]
