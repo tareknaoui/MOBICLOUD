@@ -9,6 +9,10 @@
 # 2. Envoie la commande au recepteur ExperimentCommandReceiver (adb seulement)
 # 3. Affiche la progression (logcat MobiCloud:EXP) jusqu'a la fin
 # 4. Recupere measurements.csv dans le dossier -OutDir
+# Avant ET apres la serie, mesure le debit montant BRUT du telephone (hors MobiCloud,
+# POST vers un point de mesure HTTP) : lignes operation=UPLINK, labels <label>-uplink-avant
+# et <label>-uplink-apres. Sert a reconcilier le debit MobiCloud avec le lien radio
+# (anomalie des 9,5 Mbps en LTE). Desactiver avec -NoUplink.
 #
 # AVANT DE LANCER
 # - Le cluster doit etre forme (le telephone est membre ou super-peer).
@@ -37,7 +41,10 @@ param(
     [switch]$Stop,
     [string]$OutDir = "measurements",
     [string]$Package = "com.mobicloud",
-    [int]$TimeoutMin = 120
+    [int]$TimeoutMin = 120,
+    [switch]$NoUplink,
+    [int]$UplinkSizeKb = 5120,
+    [int]$UplinkReps = 3
 )
 
 $ErrorActionPreference = "Stop"
@@ -80,6 +87,39 @@ if ($charging -and -not $AllowCharging) {
     exit 1
 }
 
+# --- Debit montant brut (sonde) ----------------------------------------------
+function Wait-ExpLine {
+    param([string]$DonePattern, [int]$Minutes)
+    $shown = 0
+    $limit = (Get-Date).AddMinutes($Minutes)
+    while ((Get-Date) -lt $limit) {
+        Start-Sleep -Seconds 3
+        $lines = @(Invoke-Adb @("logcat", "-d", "-v", "time") | Where-Object { $_ -match "MobiCloud:EXP" })
+        for ($i = $shown; $i -lt $lines.Count; $i++) {
+            Write-Host $lines[$i]
+            if ($lines[$i] -match $DonePattern) { return $true }
+        }
+        $shown = $lines.Count
+    }
+    return $false
+}
+
+function Invoke-Uplink {
+    param([string]$Tag)
+    if ($NoUplink) { return }
+    $probeLabel = "$Label-uplink-$Tag"
+    Invoke-Adb @("logcat", "-c") | Out-Null
+    $r = (Invoke-Adb @("shell", "am", "broadcast", "-n", $Receiver, "-a", "com.mobicloud.action.MEASURE_UPLINK",
+        "--es", "label", $probeLabel, "--ei", "size_kb", "$UplinkSizeKb", "--ei", "reps", "$UplinkReps")) -join " "
+    if ($r -notmatch "Broadcast completed") { Write-Host "Sonde de debit non delivree : $r" -ForegroundColor Yellow; return }
+    Write-Host "Debit montant brut ($Tag) : $UplinkReps x $UplinkSizeKb Ko"
+    if (-not (Wait-ExpLine "UPLINK $probeLabel (DONE|ERROR|STOPPED|BUSY)" 10)) {
+        Write-Host "Sonde de debit sans reponse apres 10 min" -ForegroundColor Yellow
+    }
+}
+
+Invoke-Uplink "avant"
+
 # --- Lancement ---------------------------------------------------------------
 $runId = Get-Date -Format "yyyyMMdd-HHmmss"
 $roundTrip = if ($UploadOnly) { "false" } else { "true" }
@@ -109,6 +149,8 @@ while (-not $finished -and (Get-Date) -lt $deadline) {
     $printed = $lines.Count
 }
 if (-not $finished) { Write-Host "Delai depasse ($TimeoutMin min) : la campagne continue peut-etre sur le telephone." -ForegroundColor Yellow }
+
+Invoke-Uplink "apres"
 
 # --- Recuperation ------------------------------------------------------------
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null

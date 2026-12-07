@@ -8,7 +8,14 @@ import kotlin.math.abs
  * mesurée produit une ligne CSV avec les durées par phase, le débit chronométré jusqu'au
  * dernier ACK du destinataire, et l'énergie mesurée par le BatteryManager.
  */
-enum class ExperimentOperation { UPLOAD, DOWNLOAD }
+enum class ExperimentOperation {
+    UPLOAD,
+    DOWNLOAD,
+    /** Débit montant brut, hors MobiCloud (sonde avant / après chaque série). */
+    UPLINK,
+    /** Fenêtre sans transfert : énergie de fond (cluster formé ou application arrêtée). */
+    IDLE
+}
 
 /** Échantillon instantané de la batterie (unités brutes Android : µA et mV). */
 data class EnergySample(val timeMs: Long, val currentRaw: Long, val voltageMilliVolts: Int)

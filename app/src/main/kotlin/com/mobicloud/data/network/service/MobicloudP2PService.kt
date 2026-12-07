@@ -971,6 +971,10 @@ class MobicloudP2PService : Service() {
                 memberSnapshotCacheUseCase.inMemory.value,
                 activePeerIds
             )
+            if (MandateRotationPolicy.rotationFrozen) {
+                Log.i(LOGTAG, "[$path] Fin de mandat — rotation figée (campagne de mesures), mandat renouvelé")
+                continue
+            }
             if (!hasSuccessor) {
                 Log.i(LOGTAG, "[$path] Fin de mandat — aucun successeur actif, mandat renouvelé")
                 networkEventRepository.pushEvent("[ELECTION] Fin de mandat : aucun successeur actif — mandat renouvelé")

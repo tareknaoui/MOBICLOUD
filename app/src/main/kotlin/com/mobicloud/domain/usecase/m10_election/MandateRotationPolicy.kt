@@ -25,6 +25,14 @@ object MandateRotationPolicy {
 
     const val MANDATE_DURATION_MS = 30 * 60 * 1000L
 
+    /**
+     * Campagnes sur banc (build debug) : la rotation est suspendue, le mandat est renouvelé à
+     * l'échéance. Évite que le rôle de Super-Pair passe sur un téléphone « victime » pendant
+     * l'injection de pannes. En mémoire seulement : réactivée au redémarrage de l'application.
+     */
+    @Volatile
+    var rotationFrozen: Boolean = false
+
     const val ROTATION_YIELD_MS = 2 * MANDATE_DURATION_MS
 
     /**

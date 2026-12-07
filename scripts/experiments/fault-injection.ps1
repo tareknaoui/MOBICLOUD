@@ -11,6 +11,10 @@
 # 4. Recupere le journal events.csv de chaque telephone
 # 5. Lance analyze-faults.py (delai d'ouverture, reparations retenues, fermeture)
 #
+# ROTATION DU MANDAT : figee sur tous les telephones pendant le scenario (build debug),
+# retablie a la fin, meme apres Ctrl+C. Avant chaque coupure, le role de chaque telephone
+# est releve (super_peers.csv) ; si une victime est devenue super-peer, le scenario s'arrete.
+#
 # SCENARIOS CONSEILLES (7 telephones, circuit ouvert si churn > 30 %)
 # - churn massif transitoire : 3 victimes, -OfflineS 60  -> le circuit doit s'ouvrir
 #   et retenir les reparations au lieu de saturer le reseau
@@ -34,11 +38,37 @@ param(
     [int]$OnlineS = 240,
     [switch]$CutMobileData,
     [string]$OutDir = "measurements\faults",
-    [string]$Package = "com.mobicloud"
+    [string]$Package = "com.mobicloud",
+    [switch]$KeepRotation
 )
 
 $ErrorActionPreference = "Stop"
 $RemoteEvents = "/sdcard/Android/data/$Package/files/measurements/events.csv"
+$Receiver = "$Package/com.mobicloud.data.instrumentation.ExperimentCommandReceiver"
+
+function Send-Command {
+    param([string]$Serial, [string[]]$CmdArgs)
+    & adb -s $Serial shell am broadcast -n $Receiver @CmdArgs | Out-Null
+}
+
+function Set-Rotation {
+    param([string[]]$Serials, [bool]$Enabled)
+    $flag = if ($Enabled) { "true" } else { "false" }
+    foreach ($s in $Serials) { Send-Command $s @("-a", "com.mobicloud.action.SET_ROTATION", "--ez", "enabled", $flag) }
+}
+
+# Role de chaque telephone (SUPER_PEER, MEMBER, ...) d'apres la ligne STATUS du journal.
+function Get-Roles {
+    param([string[]]$Serials)
+    $roles = @{}
+    foreach ($s in $Serials) { Send-Command $s @("-a", "com.mobicloud.action.STATUS") }
+    Start-Sleep -Seconds 2
+    foreach ($s in $Serials) {
+        $line = & adb -s $s logcat -d | Select-String "MobiCloud:EXP.*STATUS role=" | Select-Object -Last 1
+        $roles[$s] = if ($line -and ($line.Line -match "role=(\S+)")) { $Matches[1] } else { "?" }
+    }
+    return $roles
+}
 
 function Get-HostEpochMs { [long]([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) }
 
@@ -76,8 +106,21 @@ $offsets | Set-Content -Encoding utf8 (Join-Path $dir "offsets.csv")
 
 # --- Injection ---------------------------------------------------------------
 $injections = @("cycle,serial,action,host_epoch_ms")
+$superPeers = @("cycle,host_epoch_ms,super_peers")
+if (-not $KeepRotation) {
+    Set-Rotation $all $false
+    Write-Host "Rotation du mandat figee sur les $($all.Count) telephones pendant le scenario"
+}
 try {
     for ($c = 1; $c -le $Cycles; $c++) {
+        $roles = Get-Roles $all
+        $sp = @($roles.Keys | Where-Object { $roles[$_] -eq "SUPER_PEER" })
+        $superPeers += "$c,$(Get-HostEpochMs),$($sp -join ' ')"
+        Write-Host "[cycle $c] super-peer : $(if ($sp.Count) { $sp -join ', ' } else { 'aucun detecte' })"
+        $victimSp = @($sp | Where-Object { $Victims -contains $_ })
+        if ($victimSp.Count -gt 0) {
+            throw "La victime $($victimSp -join ', ') est super-peer : scenario arrete (choisir d'autres victimes)."
+        }
         foreach ($v in $Victims) { Set-Network $v $false; $injections += "$c,$v,cut,$(Get-HostEpochMs)" }
         Write-Host "[cycle $c] coupure ($(Get-Date -Format HH:mm:ss))"
         Start-Sleep -Seconds $OfflineS
@@ -89,6 +132,8 @@ try {
     # Quoi qu'il arrive (Ctrl+C compris), le reseau des victimes est retabli.
     foreach ($v in $Victims) { Set-Network $v $true }
     $injections | Set-Content -Encoding utf8 (Join-Path $dir "injections.csv")
+    $superPeers | Set-Content -Encoding utf8 (Join-Path $dir "super_peers.csv")
+    if (-not $KeepRotation) { Set-Rotation $all $true; Write-Host "Rotation du mandat retablie" }
 }
 
 # --- Journaux ----------------------------------------------------------------

@@ -31,6 +31,31 @@ class ExperimentRunner @Inject constructor(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var job: Job? = null
 
+    /**
+     * Lance une tâche de mesure (sonde) s'il n'y en a pas déjà une. [name] préfixe les lignes
+     * de journal : "<name> START", puis "<name> DONE", "<name> ERROR" ou "<name> STOPPED".
+     */
+    @Synchronized
+    fun launchTask(name: String, block: suspend () -> Unit): Boolean {
+        if (job?.isActive == true) {
+            Log.w(TAG, "$name BUSY : une mesure est déjà en cours, commande ignorée")
+            return false
+        }
+        job = scope.launch {
+            Log.i(TAG, "$name START")
+            try {
+                block()
+                Log.i(TAG, "$name DONE")
+            } catch (e: CancellationException) {
+                Log.i(TAG, "$name STOPPED")
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "$name ERROR : ${e.message}", e)
+            }
+        }
+        return true
+    }
+
     @Synchronized
     fun start(config: ExperimentConfig): Boolean {
         if (job?.isActive == true) {
@@ -85,6 +110,8 @@ class ExperimentCommandReceiver : BroadcastReceiver() {
 
     @Inject lateinit var runner: ExperimentRunner
     @Inject lateinit var availabilityEstimator: PeerAvailabilityEstimator
+    @Inject lateinit var probes: ExperimentProbes
+    @Inject lateinit var joinStateMachine: com.mobicloud.domain.usecase.m11_join.JoinStateMachine
 
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
@@ -106,6 +133,38 @@ class ExperimentCommandReceiver : BroadcastReceiver() {
                 runner.start(config)
             }
             ACTION_STOP -> runner.stop()
+            ACTION_UPLINK -> {
+                val label = intent.getStringExtra(EXTRA_LABEL) ?: "uplink"
+                val sizeBytes = intent.getIntExtra(EXTRA_SIZE_KB, 5 * 1024).coerceIn(64, 64 * 1024) * 1024
+                val reps = intent.getIntExtra(EXTRA_REPS, 3).coerceIn(1, 20)
+                val url = intent.getStringExtra(EXTRA_URL) ?: ExperimentProbes.DEFAULT_UPLINK_URL
+                runner.launchTask("UPLINK $label") { probes.measureUplink(label, sizeBytes, reps, url) }
+            }
+            ACTION_IDLE -> {
+                val label = intent.getStringExtra(EXTRA_LABEL) ?: "idle"
+                val durationMs = intent.getIntExtra(EXTRA_DURATION_S, 1200).coerceIn(10, 4 * 3600) * 1000L
+                val stopService = intent.getBooleanExtra(EXTRA_STOP_SERVICE, false)
+                runner.launchTask("IDLE $label") { probes.measureIdle(label, durationMs, stopService) }
+            }
+            ACTION_STATUS -> {
+                val state = joinStateMachine.currentState.value
+                val role = when (state) {
+                    is com.mobicloud.domain.models.m11_join.NodeJoinState.SuperPair -> "SUPER_PEER"
+                    is com.mobicloud.domain.models.m11_join.NodeJoinState.Member -> "MEMBER"
+                    else -> state::class.simpleName ?: "UNKNOWN"
+                }
+                val rotation = if (com.mobicloud.domain.usecase.m10_election.MandateRotationPolicy.rotationFrozen) "frozen" else "on"
+                Log.i(ExperimentRunner.TAG, "STATUS role=$role rotation=$rotation")
+            }
+            ACTION_SET_ROTATION -> {
+                if (!BuildConfig.DEBUG) {
+                    Log.w(ExperimentRunner.TAG, "ROTATION refusé : réservé aux builds debug")
+                    return
+                }
+                val enabled = intent.getBooleanExtra(EXTRA_ENABLED, true)
+                com.mobicloud.domain.usecase.m10_election.MandateRotationPolicy.rotationFrozen = !enabled
+                Log.i(ExperimentRunner.TAG, "ROTATION ${if (enabled) "ENABLED" else "FROZEN"}")
+            }
             ACTION_FORCE_AVAILABILITY, ACTION_CLEAR_AVAILABILITY -> {
                 if (!BuildConfig.DEBUG) {
                     Log.w(ExperimentRunner.TAG, "AVAILABILITY refusé : réservé aux builds debug")
@@ -127,6 +186,19 @@ class ExperimentCommandReceiver : BroadcastReceiver() {
         const val EXTRA_ROUND_TRIP = "round_trip"
         const val EXTRA_K = "k"
         const val EXTRA_COOLDOWN_S = "cooldown_s"
+
+        /** Débit montant brut : --es label L --ei size_kb 5120 --ei reps 3 [--es url U]. */
+        const val ACTION_UPLINK = "com.mobicloud.action.MEASURE_UPLINK"
+        /** Énergie sans transfert : --es label L --ei duration_s 1200 --ez stop_service false|true. */
+        const val ACTION_IDLE = "com.mobicloud.action.MEASURE_IDLE"
+        /** Journalise "STATUS role=SUPER_PEER|MEMBER|... rotation=on|frozen". */
+        const val ACTION_STATUS = "com.mobicloud.action.STATUS"
+        /** Build debug : --ez enabled false fige la rotation du mandat, true la rétablit. */
+        const val ACTION_SET_ROTATION = "com.mobicloud.action.SET_ROTATION"
+        const val EXTRA_URL = "url"
+        const val EXTRA_DURATION_S = "duration_s"
+        const val EXTRA_STOP_SERVICE = "stop_service"
+        const val EXTRA_ENABLED = "enabled"
 
         const val ACTION_FORCE_AVAILABILITY = "com.mobicloud.action.FORCE_AVAILABILITY"
         const val ACTION_CLEAR_AVAILABILITY = "com.mobicloud.action.CLEAR_AVAILABILITY"

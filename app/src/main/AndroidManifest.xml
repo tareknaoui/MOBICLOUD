@@ -92,6 +92,10 @@
                 <action android:name="com.mobicloud.action.STOP_EXPERIMENT" />
                 <action android:name="com.mobicloud.action.FORCE_AVAILABILITY" />
                 <action android:name="com.mobicloud.action.CLEAR_AVAILABILITY" />
+                <action android:name="com.mobicloud.action.MEASURE_UPLINK" />
+                <action android:name="com.mobicloud.action.MEASURE_IDLE" />
+                <action android:name="com.mobicloud.action.STATUS" />
+                <action android:name="com.mobicloud.action.SET_ROTATION" />
             </intent-filter>
         </receiver>
 
