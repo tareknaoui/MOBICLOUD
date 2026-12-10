@@ -45,7 +45,7 @@ coil = "2.7.0"
 zxingCore = "3.5.3"
 
 # ... SECURITY ...
-androidxSecurityCrypto = "1.0.0"
+androidxSecurityCrypto = "1.1.0"
 
 # ... STORAGE:PREFERENCES ...
 androidxDataStore = "1.2.1"
