@@ -31,11 +31,11 @@ const MSG = {
   ERROR: 0xFF
 };
 
-// Story 12.1 — MIRROR: app/.../ClusterConstants.kt#MAX_CLUSTER_SIZE (= 3).
+// Story 12.1 — MIRROR: app/.../ClusterConstants.kt#MAX_CLUSTER_SIZE (= 10).
 // Doit rester synchronisé avec la valeur Android : si MAX_CLUSTER_SIZE_SERVER < MAX_CLUSTER_SIZE
 // Android, tout currentMemberCount > MAX_CLUSTER_SIZE_SERVER est coercé à 0 → le guard
 // Isolated côté Android ne fire jamais → boucle JOIN→rejet→retry infinie sur cluster plein.
-const MAX_CLUSTER_SIZE_SERVER = 3;
+const MAX_CLUSTER_SIZE_SERVER = 10;
 
 const TTL_MS = 180_000;              // TTL registre signaling — 3 min pour survivre aux pauses Doze Android (~90s)
 const AUTH_WINDOW_MS = 30_000;       // fenêtre anti-replay auth
